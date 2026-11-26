@@ -532,8 +532,7 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 //           graph being computed reads its memory) still learns of the pressure and can act at its next safe point
 //   step 2: the captured CUDA graph executables of this backend (except the one being captured) and of the backends that
 //           are not computing; they are captured again on their next use
-// A CUDA graph executable that cannot be instantiated takes the steps in the order 0, 2, 1 (ggml_cuda_graph_instantiate):
-// an executable needs little memory and the other executables are cheap to capture again, a handler's memory is not.
+// A CUDA graph executable that cannot be instantiated goes through the same steps (ggml_cuda_graph_instantiate).
 // Everything submitted to the device completes before anything is freed. Nothing is reclaimed while the calling stream
 // captures a CUDA graph: no synchronization is legal there, so that growth fails as before.
 // A handler is called on the thread that ran out of memory, possibly inside a graph computation of the same application
@@ -3645,12 +3644,9 @@ static void ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, co
         return err;
     };
     cudaError_t err = attempt();
-    // the other executables go before anything the application owns: they are captured again in milliseconds on their
-    // next use, what a handler gives back (a cache of model weights) is uploaded again and comes back smaller
-    static const int order[GGML_CUDA_OOM_STEPS] = { 0, 2, 1 };
-    for (int i = 0; err == cudaErrorMemoryAllocation && i < GGML_CUDA_OOM_STEPS; ++i) {
+    for (int step = 0; err == cudaErrorMemoryAllocation && step < GGML_CUDA_OOM_STEPS; ++step) {
         (void) cudaGetLastError();
-        if (ggml_cuda_oom_reclaim(cuda_ctx, cuda_ctx->device, 0, order[i], graph) > 0) {
+        if (ggml_cuda_oom_reclaim(cuda_ctx, cuda_ctx->device, 0, step, graph) > 0) {
             err = attempt();
         }
     }
