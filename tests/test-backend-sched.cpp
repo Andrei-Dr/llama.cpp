@@ -1158,6 +1158,139 @@ static test_result test_free_device_buffers(ggml_backend_t gpu, ggml_backend_t c
     return TEST_OK;
 }
 
+// ggml_backend_sched_set_buffer_min_size: a floor set on the device compute buffer makes every later reserve and every
+// reallocation (after ggml_backend_sched_free_device_buffers) at least that large, the host compute buffer keeps its size,
+// and the values are unchanged. A floor below what the graph needs changes nothing.
+//   a = 1 + 1 (device), h = w + w (CPU), d = a + h (device), r = d + h (CPU), m = d + r (device)
+static test_result test_buffer_min_size(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len, bool use_device_host_buft) {
+    const std::vector<ggml_backend_t> backends = { gpu, cpu };
+    const size_t graph_size = 64;
+
+    backend_consts consts(backends, tensor_len);
+
+    ggml_init_params params_w = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_w(ggml_init(params_w));
+    ggml_tensor * w = ggml_new_tensor_1d(ctx_w.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(w, "w_host");
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors(ctx_w.get(), cpu));
+    GGML_ASSERT(buf_w != nullptr);
+    ggml_backend_buffer_set_usage(buf_w.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    {
+        std::vector<float> data(tensor_len, 1.0f);
+        ggml_backend_tensor_set(w, data.data(), 0, ggml_nbytes(w));
+    }
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    // a fresh graph for every reserve and allocation (the scheduler splits the graph it is given in place)
+    ggml_context_ptr ctx;
+    ggml_cgraph * gf = nullptr;
+    ggml_tensor * m  = nullptr;
+    struct pinned { ggml_tensor * t; ggml_backend_t backend; };
+    std::vector<pinned> nodes;
+    auto build = [&]() {
+        ggml_init_params params = {
+            /*.mem_size   =*/ graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx.reset(ggml_init(params));
+        gf = ggml_new_graph_custom(ctx.get(), graph_size, /*grads =*/ false);
+        nodes.clear();
+        auto add = [&](ggml_tensor * x, ggml_tensor * y, ggml_backend_t backend, const char * name) {
+            ggml_tensor * t = ggml_add(ctx.get(), x, y);
+            ggml_set_name(t, name);
+            ggml_build_forward_expand(gf, t);
+            nodes.push_back({ t, backend });
+            return t;
+        };
+        ggml_tensor * a = add(consts.one[0], consts.one[0], gpu, "a"); // 2
+        ggml_tensor * h = add(w, w, cpu, "h");                         // 2
+        ggml_tensor * d = add(a, h, gpu, "d");                         // 4
+        ggml_tensor * r = add(d, h, cpu, "r");                         // 6
+        m = add(d, r, gpu, "m");                                       // 10
+        ggml_set_output(m);
+
+        ggml_backend_sched_reset(sched.get());
+        for (const pinned & n : nodes) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), n.t, n.backend);
+        }
+    };
+    build();
+    if (!backend_supports_op(gpu, nodes[0].t)) {
+        return skip("%s does not support %s", ggml_backend_name(gpu), ggml_op_name(nodes[0].t->op));
+    }
+
+    auto reserve = [&]() {
+        build();
+        return ggml_backend_sched_reserve(sched.get(), gf);
+    };
+    auto run = [&](const char * what) -> test_result {
+        build();
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("%s: failed to allocate the graph", what);
+        }
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("%s: failed to compute the graph", what);
+        }
+        std::vector<float> data(tensor_len);
+        ggml_backend_tensor_get(m, data.data(), 0, ggml_nbytes(m));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != 10.0f) {
+                return fail("%s: m[%" PRId64 "] = %f, expected 10", what, i, data[i]);
+            }
+        }
+        return TEST_OK;
+    };
+
+    test_result res = run("no floor");
+    if (res != TEST_OK) {
+        return res;
+    }
+    const size_t size_dev  = ggml_backend_sched_get_buffer_size(sched.get(), gpu);
+    const size_t size_host = ggml_backend_sched_get_buffer_size(sched.get(), cpu);
+
+    // a floor below the need: nothing changes
+    ggml_backend_sched_set_buffer_min_size(sched.get(), gpu, 1);
+    if (!reserve()) {
+        return fail("floor 1: the reserve failed");
+    }
+    if (ggml_backend_sched_get_buffer_size(sched.get(), gpu) != size_dev) {
+        return fail("floor 1: device compute buffer %zu bytes, %zu without a floor", ggml_backend_sched_get_buffer_size(sched.get(), gpu), size_dev);
+    }
+
+    const size_t floor = size_dev + (1u << 20);
+    ggml_backend_sched_set_buffer_min_size(sched.get(), gpu, floor);
+
+    // the next reserve takes the floor
+    if (!reserve()) {
+        return fail("the reserve with a floor of %zu bytes failed", floor);
+    }
+    if (ggml_backend_sched_get_buffer_size(sched.get(), gpu) < floor) {
+        return fail("reserve: device compute buffer %zu bytes, below its floor of %zu", ggml_backend_sched_get_buffer_size(sched.get(), gpu), floor);
+    }
+    if (ggml_backend_sched_get_buffer_size(sched.get(), cpu) != size_host) {
+        return fail("reserve: host compute buffer %zu bytes, it was %zu (its floor is not set)", ggml_backend_sched_get_buffer_size(sched.get(), cpu), size_host);
+    }
+    if ((res = run("after the reserve")) != TEST_OK) {
+        return res;
+    }
+
+    // a reallocation after the device buffer was given back takes it too
+    ggml_backend_sched_free_device_buffers(sched.get());
+    if ((res = run("after the free")) != TEST_OK) {
+        return res;
+    }
+    if (ggml_backend_sched_get_buffer_size(sched.get(), gpu) < floor) {
+        return fail("reallocation: device compute buffer %zu bytes, below its floor of %zu", ggml_backend_sched_get_buffer_size(sched.get(), gpu), floor);
+    }
+    return TEST_OK;
+}
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -1218,6 +1351,11 @@ int main(int argc, char ** argv) {
             for (int tensor_len : { 2, 4096, 1 << 20 }) {
                 case_begin("test_free_device_buffers              %-8s tensor_len = %7d", name_backend, tensor_len);
                 case_end(test_free_device_buffers(backend, cpu, tensor_len, use_device_host_buft));
+            }
+
+            for (int tensor_len : { 2, 4096, 1 << 20 }) {
+                case_begin("test_buffer_min_size                  %-8s tensor_len = %7d", name_backend, tensor_len);
+                case_end(test_buffer_min_size(backend, cpu, tensor_len, use_device_host_buft));
             }
 
             log_maybe("\n");

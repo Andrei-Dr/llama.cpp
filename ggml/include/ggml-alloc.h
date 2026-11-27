@@ -53,6 +53,10 @@ GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 // (also the state a device buffer that could not grow leaves behind)
 GGML_API void           ggml_gallocr_free_device_buffers(ggml_gallocr_t galloc);
 
+// lower bound of a buffer's size at every later reserve or reallocation (a size a graph of another shape was measured to
+// need at runtime); 0 = none. A buffer that is already larger is not shrunk.
+GGML_API void           ggml_gallocr_set_min_size(ggml_gallocr_t galloc, int buffer_id, size_t size);
+
 // pre-allocate buffers from a measure graph - does not allocate or modify the graph
 // call with a worst-case graph to avoid buffer reallocations
 // not strictly required for single buffer usage: ggml_gallocr_alloc_graph will reallocate the buffers automatically if needed
