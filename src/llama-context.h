@@ -427,9 +427,6 @@ private:
 
     bool sched_need_reserve = true;
 
-    int64_t diag_reserve_build_us = 0; // diag: the graph builds and the scheduler's part of the last sched_reserve
-    int64_t diag_reserve_sched_us = 0;
-
     // MoE prefill mode (see decode): the scheduler is reserved for n_ubatch_prefill and the MoE cache is suspended
     bool     moe_prefill_mode   = false;
     bool     moe_prefill_unfit  = false; // the prefill compute buffers did not fit: prompts run at n_ubatch from then on

@@ -954,16 +954,11 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
-            const int64_t t_diag_free_us = ggml_time_us(); // diag
-            const size_t diag_old_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
-                const int64_t t_diag_alloc_us = ggml_time_us(); // diag
                 galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-                GGML_LOG_INFO("%s: diag: %s buffer: %.2f MiB freed in %.2f ms, %.2f MiB allocated in %.2f ms\n", __func__, ggml_backend_buft_name(galloc->bufts[i]),
-                    diag_old_size / 1024.0 / 1024.0, (t_diag_alloc_us - t_diag_free_us) / 1000.0, new_size / 1024.0 / 1024.0, (ggml_time_us() - t_diag_alloc_us) / 1000.0);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
