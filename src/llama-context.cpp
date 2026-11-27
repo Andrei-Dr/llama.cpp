@@ -890,6 +890,7 @@ void llama_context::sched_reserve() {
         /*.parallel   =*/ cparams.pipeline_parallel,
         /*.op_offload =*/ cparams.op_offload,
     });
+    apply_compute_buf_floors();
 
     // in the MoE prefill mode the device memory of the MoE cache is free: the expert weights of a layer are uploaded while
     // the previous split computes (the reserve below and the batches after it are split with the same setting)
@@ -937,6 +938,7 @@ void llama_context::sched_reserve() {
                     /*.parallel   =*/ false,
                     /*.op_offload =*/ cparams.op_offload,
                 });
+                apply_compute_buf_floors();
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -1331,6 +1333,33 @@ ggml_cgraph * llama_context::recover_graph_alloc(llm_graph_result * res, const l
         }
     }
     return nullptr;
+}
+
+void llama_context::apply_compute_buf_floors() {
+    if (!sched || (compute_buf_floor[0].empty() && compute_buf_floor[1].empty())) {
+        return;
+    }
+    // every backend, 0 included: a scheduler kept across a mode switch must not keep the other mode's floor
+    const std::vector<size_t> & floor = compute_buf_floor[moe_prefill_mode ? 1 : 0];
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        ggml_backend_sched_set_buffer_min_size(sched.get(), backend_ptrs[i], i < floor.size() ? floor[i] : 0);
+    }
+}
+
+// after a recovery (recover_graph_alloc): the buffer sizes this graph needed become the floor of every later reserve of the
+// mode, and of the reallocations of the scheduler that is current now
+void llama_context::record_compute_buf_floors() {
+    std::vector<size_t> & floor = compute_buf_floor[moe_prefill_mode ? 1 : 0];
+    floor.resize(backend_ptrs.size(), 0);
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        const size_t sz = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        if (sz > floor[i]) {
+            LLAMA_LOG_WARN("%s: %s compute buffer floor %.2f MiB from now on (%s)\n", __func__,
+                    ggml_backend_name(backend_ptrs[i]), sz/1048576.0, moe_prefill_mode ? "MoE prefill mode" : "generation");
+            floor[i] = sz;
+        }
+    }
+    apply_compute_buf_floors();
 }
 
 size_t llama_context::device_pools_size() const {
@@ -2290,6 +2319,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 ret = GGML_STATUS_ALLOC_FAILED;
                 return nullptr;
             }
+            record_compute_buf_floors();
         }
 
         gf_res_prev_active = res;

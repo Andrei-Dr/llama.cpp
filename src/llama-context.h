@@ -462,6 +462,13 @@ private:
     // and build + allocate the graph again after each step. nullptr when nothing gave enough back.
     ggml_cgraph * recover_graph_alloc(llm_graph_result * res, const llm_graph_params & gparams);
     int n_diag_alloc = 0; // diag: small-ubatch graphs allocated (LLAMA_DIAG_ALLOC_FAIL)
+
+    // per mode (0: generation, 1: MoE prefill mode) and backend (backend_ptrs index): the compute buffer size a recovery
+    // needed beyond the reserve. Every later reserve of that mode starts at least this large, so the same graph shape does not
+    // recover again and again (ggml_backend_sched_set_buffer_min_size); a floor of one mode never applies to the other
+    std::array<std::vector<size_t>, 2> compute_buf_floor;
+    void apply_compute_buf_floors();
+    void record_compute_buf_floors();
     size_t device_pools_size() const;
     bool   moe_cache_restore();
     bool   moe_cache_rebuild(size_t size, const char * why);
