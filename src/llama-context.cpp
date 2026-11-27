@@ -1170,9 +1170,10 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
         }
         sched_need_reserve = true;
         if (was_prefill) {
-            // what the pools of the device (every context) grew to in the prefill: the next prefill needs that room again
-            // (entry check below, against the same device-wide measure)
-            moe_prefill_pools = std::max(moe_prefill_pools, device_pools_size());
+            // what the pools of the device (every context) grew to in this prefill: the next prefill needs about that room
+            // again (entry check below, against the same device-wide measure). The last prefill, not the largest ever: the
+            // pools grow with the KV length, and a later short prompt must not be held to a long one's pools
+            moe_prefill_pools = device_pools_size();
         }
         trim_device_pools();
         if (!moe_cache_restore()) {
@@ -1190,7 +1191,13 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
     static const bool stay_on = !getenv("LLAMA_MOE_PREFILL_STAY") || atoi(getenv("LLAMA_MOE_PREFILL_STAY")) != 0;
     const bool stay = stay_on && moe_prefill_mode && (int64_t) n_tokens_all > moe_cache->max_batch();
 
-    const bool big = cparams.n_ubatch_prefill > 0 && (n_tokens_all > cparams.n_ubatch || stay) && !moe_prefill_unfit;
+    const bool want_big = cparams.n_ubatch_prefill > 0 && (n_tokens_all > cparams.n_ubatch || stay) && !moe_prefill_unfit;
+    // a batch that is no prompt chunk (generation, a draft check) ends the prompt, as it ends the mode: a prompt that was
+    // refused the mode for the room of its pools (moe_prefill_skip) ran at n_ubatch, the next prompt is evaluated again
+    if (!want_big) {
+        moe_prefill_skip = false;
+    }
+    const bool big = want_big && !moe_prefill_skip;
 
     // a device allocation failed under a graph that read the cache (moe_cache_give_back could not free it then): the cache
     // is given back now, and restored smaller below (or after the prefill)
@@ -1228,9 +1235,11 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
             // ends): free the scheduler and the pools, and try once more before giving up
             // The reserve fitting is not enough: the pools grow back during the prefill (to what the device's pools held at
             // the end of the last prefill, and at least to what the retry below released), and with nothing left beside the buffers the
-            // first pool growth fails mid-graph with nothing to release (the cache is suspended already). The mode is then
-            // latched off like a reserve that does not fit.
+            // first pool growth fails mid-graph with nothing to release (the cache is suspended already). That refusal is
+            // for this prompt only (moe_prefill_skip): the room depends on the pools held and the KV length, which change by
+            // the next prompt. Only a reserve that does not fit latches the mode off for the process.
             bool   fit      = false;
+            bool   no_room  = false;
             size_t released = 0;
             for (int attempt = 0; attempt < 2 && !fit; ++attempt) {
                 try {
@@ -1240,8 +1249,9 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
                     const size_t want = std::max(released, moe_prefill_pools > held ? moe_prefill_pools - held : 0) + llama_diag_regrow();
                     const size_t free = device_free_min();
                     if (free < want) {
-                        LLAMA_LOG_WARN("%s: prefill ubatch %u fits, but the %.1f MiB of pools the prefill grows back would not fit beside it (%.1f MiB free): prompts run at ubatch %u from now on\n",
+                        LLAMA_LOG_WARN("%s: prefill ubatch %u fits, but the %.1f MiB of pools the prefill grows back would not fit beside it (%.1f MiB free): this prompt runs at ubatch %u\n",
                                 __func__, cparams.n_ubatch_prefill, want/1048576.0, free/1048576.0, cparams.n_ubatch);
+                        no_room = true;
                         break;
                     }
                     fit = true;
@@ -1262,7 +1272,11 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
             if (fit) {
                 LLAMA_LOG_INFO("%s: MoE prefill mode on: ubatch %u, MoE cache suspended\n", __func__, cparams.n_ubatch_prefill);
             } else {
-                moe_prefill_unfit = true;
+                if (no_room) {
+                    moe_prefill_skip = true;
+                } else {
+                    moe_prefill_unfit = true;
+                }
                 leave();
             }
         } else {
@@ -1424,14 +1438,15 @@ ggml_cgraph * llama_context::recover_graph_alloc(llm_graph_result * res, const l
 
     if (gf_short) {
         // nothing left to release: the graph runs (failing the batch would drop the request), and a pool growth may still
-        // take memory from a context that is idle by then. In the MoE prefill mode the mode ends at the next chunk.
+        // take memory from a context that is idle by then. In the MoE prefill mode the mode ends at the next chunk, for the
+        // rest of this prompt (moe_prefill_skip); the next prompt is evaluated again.
         done();
         if (moe_prefill_mode) {
-            moe_prefill_unfit = true;
+            moe_prefill_skip = true;
         }
         LLAMA_LOG_WARN("%s: no step left: this graph runs with %.1f MiB free for %.1f MiB of pools that grow back%s\n", __func__,
                 device_free_min()/1048576.0, regrow/1048576.0,
-                moe_prefill_mode ? "; the MoE prefill mode ends at the next chunk, prompts run at ubatch n_ubatch from now on" : "");
+                moe_prefill_mode ? "; the MoE prefill mode ends at the next chunk, the rest of this prompt runs at ubatch n_ubatch" : "");
         return gf_short;
     }
     return nullptr;

@@ -430,6 +430,8 @@ private:
     // MoE prefill mode (see decode): the scheduler is reserved for n_ubatch_prefill and the MoE cache is suspended
     bool     moe_prefill_mode   = false;
     bool     moe_prefill_unfit  = false; // the prefill compute buffers did not fit: prompts run at n_ubatch from then on
+    bool     moe_prefill_skip   = false; // this prompt was refused the mode (no room for its pools, or a recovery ran out
+                                         // of steps in it): it runs at n_ubatch; cleared by the next batch that is no prompt chunk
     uint64_t n_decode_calls     = 0;
     uint64_t moe_resume_at      = 0;     // decode call of the next attempt to resume a MoE cache that did not fit back
 
@@ -454,7 +456,7 @@ private:
     std::atomic<size_t> moe_pressure_need { 0 };         // a device allocation failed since the last restore: bytes asked for (at least 1)
     size_t moe_decode_compute     = 0;                   // device compute buffers of the last reserve outside the prefill mode
     size_t moe_pool_room          = 0;                   // largest device pools seen at the end of a generation
-    size_t moe_prefill_pools      = 0;                   // largest device pools (every context) at the end of a MoE prefill mode
+    size_t moe_prefill_pools      = 0;                   // device pools (every context) at the end of the last MoE prefill mode
     bool   moe_oom_handler        = false;               // registered with the device backends
 
     size_t moe_cache_give_back(ggml_backend_dev_t dev, size_t need);
