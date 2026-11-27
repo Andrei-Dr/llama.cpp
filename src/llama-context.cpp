@@ -868,6 +868,7 @@ void llama_context::sched_reserve() {
     synchronize();
 
     const int64_t t_start_us = ggml_time_us();
+    diag_reserve_build_us = diag_reserve_sched_us = 0; // diag
 
     const uint32_t n_seqs = cparams.n_seq_max;
     const uint32_t n_tokens = std::min(cparams.n_ctx, n_ubatch_eff());
@@ -1025,6 +1026,9 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+    // diag
+    LLAMA_LOG_INFO("%s: diag: of the reserve, graph builds %.2f ms, scheduler (split + allocation) %.2f ms\n",
+            __func__, diag_reserve_build_us/1000.0, diag_reserve_sched_us/1000.0);
 
     if (!moe_prefill_mode) {
         // what a MoE cache that is rebuilt to fit must leave to the scheduler (moe_cache_restore)
@@ -3473,7 +3477,9 @@ ggml_cgraph * llama_context::graph_reserve(
 
     res->reset();
 
+    const int64_t t_diag_build_us = ggml_time_us(); // diag
     auto * gf = model.build_graph(gparams);
+    diag_reserve_build_us += ggml_time_us() - t_diag_build_us;
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
@@ -3485,6 +3491,7 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_outputs = save_n_outputs;
 
     // initialize scheduler with the specified graph
+    const int64_t t_diag_sched_us = ggml_time_us(); // diag
     if (split_only) {
         if (sizes) {
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
@@ -3496,6 +3503,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
         return nullptr;
     }
+    diag_reserve_sched_us += ggml_time_us() - t_diag_sched_us;
 
     return gf;
 }
