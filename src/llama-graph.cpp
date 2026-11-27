@@ -2571,15 +2571,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
     // backend: the device that computes the expert matmuls, nullptr to leave them to the scheduler
-    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, ggml_backend_t backend = nullptr) {
+    // cpu_backend: with no device given, the CPU backend the expert matmuls are pinned to (the CPU part of a hybrid split
+    // of a ubatch the device would offload whole), nullptr to leave them to the scheduler
+    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, ggml_backend_t backend = nullptr, ggml_backend_t cpu_backend = nullptr) {
         // build_lora_mm_id wraps the matmul in a mul when the weight has a per-expert scale
         auto pin = [&](ggml_tensor * res) {
-            if (backend == nullptr) {
+            ggml_backend_t to = backend != nullptr ? backend : cpu_backend;
+            if (to == nullptr) {
                 return;
             }
             ggml_tensor * mm = res->op == GGML_OP_MUL_MAT_ID ? res : res->src[0];
             GGML_ASSERT(mm != nullptr && mm->op == GGML_OP_MUL_MAT_ID);
-            ggml_backend_sched_set_tensor_backend(sched, mm, backend);
+            ggml_backend_sched_set_tensor_backend(sched, mm, to);
         };
 
         if (!cached && backend == nullptr && moe_overlap) {
@@ -2748,7 +2751,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // experts while the device works. Each side leaves the rows of the other as zero (the device: after the mask)
         ggml_tensor * dev = build_experts(cur, selected_experts, hybrid.dev_ids, false, hybrid.backend);
         ggml_build_forward_expand(gf, dev);
-        experts = build_experts(cur, selected_experts, hybrid.cpu_ids, false);
+        experts = build_experts(cur, selected_experts, hybrid.cpu_ids, false, nullptr, hybrid.cpu_backend);
         ggml_build_forward_expand(gf, experts);
         // the mask and the sum run on the device after the CPU part: the mask is not an input of the device chain, whose
         // splits then read nothing from the host but the experts

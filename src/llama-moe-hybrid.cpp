@@ -218,6 +218,9 @@ std::unique_ptr<llama_moe_hybrid> llama_moe_hybrid::init_from_env(const llama_mo
     if (const char * e = getenv("LLAMA_MOE_HYBRID_MAX")) {
         p.n_max = atoll(e);
     }
+    if (const char * e = getenv("LLAMA_MOE_HYBRID_OVER_OFFLOAD")) {
+        p.over_offload = atoi(e) != 0;
+    }
     if (const char * e = getenv("LLAMA_MOE_HYBRID_COSTS")) {
         float a = 0, c = 0, g = 0, h = 0;
         if (sscanf(e, "%f,%f,%f,%f", &a, &c, &g, &h) == 4 && a > 0 && c >= 0 && g > 0 && h >= 0) {
@@ -238,8 +241,9 @@ llama_moe_hybrid::llama_moe_hybrid(const llama_model & model, const llama_moe_hy
         l.params = &this->params;
     }
     LLAMA_LOG_INFO("llama_moe_hybrid: ubatches of %lld to %lld tokens split the host experts of a layer between the CPU and the device "
-            "(us per layer: %.1f per routed token, %.1f per CPU expert, %.1f per uploaded expert, %.1f per cached expert)\n",
-            (long long) params.n_min, (long long) params.n_max, params.us_assign, params.us_cpu_expert, params.us_gpu_expert, params.us_gpu_cached);
+            "(us per layer: %.1f per routed token, %.1f per CPU expert, %.1f per uploaded expert, %.1f per cached expert)%s\n",
+            (long long) params.n_min, (long long) params.n_max, params.us_assign, params.us_cpu_expert, params.us_gpu_expert, params.us_gpu_cached,
+            params.over_offload ? ", also where the device would offload the ubatch" : "");
 }
 
 llama_moe_hybrid::~llama_moe_hybrid() {
@@ -263,7 +267,7 @@ llama_moe_hybrid_lookup llama_moe_hybrid::build_lookup(const llm_graph_context &
     const int64_t n_used   = selected_experts->ne[0];
     const int64_t n_tokens = selected_experts->ne[1];
 
-    if (il < 0 || il >= (int32_t) layers.size() || n_tokens < params.n_min || n_tokens > params.n_max) {
+    if (il < 0 || il >= (int32_t) layers.size() || !splits_size(params, n_tokens, false)) {
         return {};
     }
     // the same limits as the CPU part of the MoE cache, and no observer of the graph: the stand-in ids of the device chain
@@ -319,7 +323,10 @@ llama_moe_hybrid_lookup llama_moe_hybrid::build_lookup(const llm_graph_context &
         }
     }
 
-    // a device that offloads such ubatches from host weights takes the whole layer, there is no CPU part to split from
+    // a device that offloads such ubatches from host weights takes the whole layer, there is no CPU part to split from;
+    // over the offload threshold (LLAMA_MOE_HYBRID_OVER_OFFLOAD) the layer is split all the same, and the CPU part is
+    // pinned, or the scheduler would hand it to the device
+    bool device_offloads = false;
     {
         ggml_tensor probe = {};
         probe.op    = GGML_OP_MUL_MAT_ID;
@@ -328,11 +335,12 @@ llama_moe_hybrid_lookup llama_moe_hybrid::build_lookup(const llm_graph_context &
         probe.ne[1] = n_used;
         probe.ne[2] = n_tokens;
         probe.ne[3] = 1;
-        for (int i = 0; i < n_backends; ++i) {
-            if (ggml_backend_offload_op(ggml_backend_sched_get_backend(g.sched, i), &probe)) {
-                return {};
-            }
+        for (int i = 0; i < n_backends && !device_offloads; ++i) {
+            device_offloads = ggml_backend_offload_op(ggml_backend_sched_get_backend(g.sched, i), &probe);
         }
+    }
+    if (!splits_size(params, n_tokens, device_offloads)) {
+        return {};
     }
 
     layer_state & l = layers[il];
@@ -347,7 +355,8 @@ llama_moe_hybrid_lookup llama_moe_hybrid::build_lookup(const llm_graph_context &
     }
 
     llama_moe_hybrid_lookup res;
-    res.backend = backend;
+    res.backend     = backend;
+    res.cpu_backend = device_offloads ? g.backend_cpu : nullptr;
     {
         ggml_tensor * args[1] = { ids };
         res.dev_ids = ggml_custom_4d(g.ctx0, GGML_TYPE_I32, n_used, n_tokens, 1, 1, args, 1, llama_moe_hybrid_dev_ids_op, 1, &l);

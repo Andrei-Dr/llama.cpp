@@ -105,9 +105,23 @@ static void test_fill_dev_ids() {
     }
 }
 
+static void test_splits_size() {
+    llama_moe_hybrid_params p; // 33..127, under the offload threshold only
+    CHECK(!llama_moe_hybrid::splits_size(p, 32, false) && llama_moe_hybrid::splits_size(p, 33, false) && llama_moe_hybrid::splits_size(p, 127, false));
+    CHECK(!llama_moe_hybrid::splits_size(p, 128, false));
+    // a size the device offloads from host weights is the device's, whatever the range
+    p.n_max = 512;
+    CHECK(llama_moe_hybrid::splits_size(p, 300, false) && !llama_moe_hybrid::splits_size(p, 300, true) && !llama_moe_hybrid::splits_size(p, 512, true));
+    // unless the hybrid is set over the offload threshold: then its range alone decides
+    p.over_offload = true;
+    CHECK(llama_moe_hybrid::splits_size(p, 300, true) && llama_moe_hybrid::splits_size(p, 512, true) && llama_moe_hybrid::splits_size(p, 33, true));
+    CHECK(!llama_moe_hybrid::splits_size(p, 513, true) && !llama_moe_hybrid::splits_size(p, 32, true) && !llama_moe_hybrid::splits_size(p, 513, false));
+}
+
 int main() {
     test_choose_split();
     test_fill_dev_ids();
+    test_splits_size();
     printf("OK\n");
     return 0;
 }

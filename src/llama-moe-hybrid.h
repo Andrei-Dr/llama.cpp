@@ -24,6 +24,9 @@ struct llm_graph_context;
 //
 // Environment: LLAMA_MOE_HYBRID=1 enables it, LLAMA_MOE_HYBRID_MIN / LLAMA_MOE_HYBRID_MAX set the ubatch sizes (default
 // 33..127 tokens), LLAMA_MOE_HYBRID_COSTS="assign,cpu_expert,gpu_expert,gpu_cached" the cost model.
+// LLAMA_MOE_HYBRID_OVER_OFFLOAD=1: a ubatch inside the sizes is split also when the device would offload it whole from
+// host weights (GGML_OP_OFFLOAD_MIN_BATCH); the CPU part is then pinned to the CPU. Not in MoE prefill mode, where the
+// MoE cache is suspended and the hybrid stands back: there the offload threshold decides as before.
 
 struct llama_moe_hybrid_params {
     int64_t n_min         = 33;
@@ -32,11 +35,13 @@ struct llama_moe_hybrid_params {
     float   us_cpu_expert = 10.0f;
     float   us_gpu_expert = 95.0f;
     float   us_gpu_cached = 10.0f;
+    bool    over_offload  = false; // split also the ubatches the device would offload whole
 };
 
 // the split of the selected experts of a layer, see llama_moe_hybrid::build_lookup
 struct llama_moe_hybrid_lookup {
     ggml_backend_t backend = nullptr; // the device that computes dev_ids, nullptr if the layer is not split
+    ggml_backend_t cpu_backend = nullptr; // the CPU backend the matmuls of cpu_ids are pinned to, nullptr where the scheduler leaves them on the CPU anyway
     ggml_tensor *  dev_ids = nullptr; // I32 [n_expert_used, n_tokens] the experts the device computes, a stand-in expert where the CPU computes
     ggml_tensor *  cpu_ids = nullptr; // I32 [n_expert_used, n_tokens] the experts the CPU computes, -1 where the device computes
     ggml_tensor *  mask    = nullptr; // F32 [1, n_expert_used, n_tokens] 1 where the device computes, 0 on the stand-in rows
@@ -65,6 +70,11 @@ public:
     // matmuls; no backend if the layer is not split (ubatch size, experts not in plain host memory, no GPU, ...)
     // the three tensors are computed by one CPU split, added to the graph here
     llama_moe_hybrid_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+
+    // whether a ubatch of n_tokens is one the hybrid splits, device_offloads: the device would take it whole from host weights
+    static bool splits_size(const llama_moe_hybrid_params & params, int64_t n_tokens, bool device_offloads) {
+        return n_tokens >= params.n_min && n_tokens <= params.n_max && (params.over_offload || !device_offloads);
+    }
 
     // the cost model: counts[e] = tokens routed to expert e, cached[e] != 0 if the MoE cache holds it (cached may be nullptr)
     static llama_moe_hybrid_split choose_split(const int32_t * counts, const uint8_t * cached, int64_t n_expert, const llama_moe_hybrid_params & params);
