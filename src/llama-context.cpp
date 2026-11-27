@@ -848,6 +848,26 @@ static bool llama_moe_upload_ahead_enabled() {
 
 // a device a MoE cache can live on (llama_moe_cache takes the same two types). An accelerator backend (BLAS) is a device
 // too, with no memory of its own: it reports 0 bytes free, and counting it left no room for any cache
+// Once a recovery ran (recover_graph_alloc), every MoE cache restore of the process leaves at least this much device
+// memory free beside the compute buffers: at least 64 MiB, or the pools the recovery released (they grow back to about
+// their size; the larger value stays). Process-wide like the device it describes: the recovering context (e.g. a draft)
+// is often not the one that owns the cache.
+static std::atomic<size_t> g_moe_recovery_margin { 0 };
+
+static void llama_moe_recovery_margin_raise(size_t pools) {
+    const size_t want = std::max<size_t>(pools, 64u << 20);
+    size_t prev = g_moe_recovery_margin.load();
+    while (prev < want && !g_moe_recovery_margin.compare_exchange_weak(prev, want)) {
+    }
+}
+
+// diag: LLAMA_DIAG_REGROW_MIB=M counts M MiB more of pools that grow back, at a recovery and at a MoE prefill mode entry, so
+// their check fails without a full device (the next step runs, or the prefill mode is latched off)
+static size_t llama_diag_regrow() {
+    static const size_t bytes = getenv("LLAMA_DIAG_REGROW_MIB") ? (size_t) std::max(0, atoi(getenv("LLAMA_DIAG_REGROW_MIB"))) << 20 : 0;
+    return bytes;
+}
+
 static bool moe_cache_dev(ggml_backend_dev_t dev) {
     if (!dev) {
         return false;
@@ -1139,6 +1159,7 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
     // more, larger, by the next prefill. Kept, it stays at the size the prefill reserved.
     static const bool keep_host = getenv("LLAMA_MOE_PREFILL_KEEP_HOST") && atoi(getenv("LLAMA_MOE_PREFILL_KEEP_HOST")) != 0;
     auto leave = [&]() {
+        const bool was_prefill = moe_prefill_mode;
         moe_prefill_mode   = false;
         if (keep_host && sched) {
             ggml_backend_sched_free_device_buffers(sched.get());
@@ -1146,6 +1167,11 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
             sched.reset();
         }
         sched_need_reserve = true;
+        if (was_prefill) {
+            // what the pools of the device (every context) grew to in the prefill: the next prefill needs that room again
+            // (entry check below, against the same device-wide measure)
+            moe_prefill_pools = std::max(moe_prefill_pools, device_pools_size());
+        }
         trim_device_pools();
         if (!moe_cache_restore()) {
             LLAMA_LOG_WARN("%s: the MoE cache does not fit back after the prefill, generation runs without it for now\n", __func__);
@@ -1198,16 +1224,32 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
             moe_prefill_mode = true;
             // a first failure may be pool growth left by the previous generation (the pools are only trimmed when the mode
             // ends): free the scheduler and the pools, and try once more before giving up
-            bool fit = false;
+            // The reserve fitting is not enough: the pools grow back during the prefill (to what the device's pools held at
+            // the end of the last prefill, and at least to what the retry below released), and with nothing left beside the buffers the
+            // first pool growth fails mid-graph with nothing to release (the cache is suspended already). The mode is then
+            // latched off like a reserve that does not fit.
+            bool   fit      = false;
+            size_t released = 0;
             for (int attempt = 0; attempt < 2 && !fit; ++attempt) {
                 try {
                     sched_need_reserve = true;
                     sched_reserve();
+                    const size_t held = device_pools_size();
+                    const size_t want = std::max(released, moe_prefill_pools > held ? moe_prefill_pools - held : 0) + llama_diag_regrow();
+                    const size_t free = device_free_min();
+                    if (free < want) {
+                        LLAMA_LOG_WARN("%s: prefill ubatch %u fits, but the %.1f MiB of pools the prefill grows back would not fit beside it (%.1f MiB free): prompts run at ubatch %u from now on\n",
+                                __func__, cparams.n_ubatch_prefill, want/1048576.0, free/1048576.0, cparams.n_ubatch);
+                        break;
+                    }
                     fit = true;
                 } catch (const std::exception & e) {
                     if (attempt == 0) {
                         sched.reset();
+                        const size_t pools0 = device_pools_size();
                         trim_device_pools();
+                        const size_t pools1 = device_pools_size();
+                        released = pools0 > pools1 ? pools0 - pools1 : 0;
                         continue;
                     }
                     // latched: retrying on every prompt would release and upload the cache twice each time
@@ -1280,18 +1322,49 @@ ggml_cgraph * llama_context::recover_graph_alloc(llm_graph_result * res, const l
     LLAMA_LOG_WARN("%s: a compute buffer could not grow for a ubatch of %d tokens: releasing this context's pools and CUDA graphs\n",
             __func__, (int) gparams.ubatch.n_tokens);
     synchronize();
+
+    // The pools a step releases grow back as soon as the graphs run (the flash-attention K/V scratch alone is about 100 MiB
+    // at 100k tokens). A compute buffer that only fits in their place makes the graph's first pool growth fail mid-graph,
+    // where nothing is left to release (s13: an abort at 100k tokens). So a rebuilt graph only counts when the pools released
+    // so far (this context's, then the idle contexts' at reclaim step 0) still fit beside it; otherwise the next step runs.
+    const size_t pools_before = device_pools_size();
     trim_device_pools();
+    const size_t pools_after = device_pools_size();
+    size_t regrow = (pools_before > pools_after ? pools_before - pools_after : 0) + llama_diag_regrow();
+
+    ggml_cgraph * gf_short = nullptr; // allocated, but the released pools would not fit back beside it
+    auto counts = [&](ggml_cgraph * gf) -> bool {
+        const size_t free = device_free_min();
+        if (free >= regrow) {
+            return true;
+        }
+        LLAMA_LOG_WARN("%s: the compute buffer fits, but the %.1f MiB of pools released for it would not grow back (%.1f MiB free): next step\n",
+                __func__, regrow/1048576.0, free/1048576.0);
+        gf_short = gf;
+        return false;
+    };
+    auto done = [&]() {
+        // every later cache restore leaves this much room beside the compute buffers (moe_cache_restore)
+        llama_moe_recovery_margin_raise(regrow);
+    };
+
     if (ggml_cgraph * gf = rebuild()) {
-        LLAMA_LOG_WARN("%s: recovered after releasing this context's pools and CUDA graphs\n", __func__);
-        return gf;
+        if (counts(gf)) {
+            done();
+            LLAMA_LOG_WARN("%s: recovered after releasing this context's pools and CUDA graphs\n", __func__);
+            return gf;
+        }
     }
 
-    // what is missing on a device: the buffer this graph needs there, less what the device has free now
+    // what is missing on a device: the buffer this graph needs there plus the pools that grow back, less what the device has
+    // free now (with the buffer allocated already: only the pools)
     size_t need = 0;
     {
         std::vector<size_t> sizes(backend_ptrs.size(), 0);
-        if (ggml_cgraph * gf = build()) {
-            ggml_backend_sched_reserve_size(sched.get(), gf, sizes.data());
+        if (!gf_short) {
+            if (ggml_cgraph * gf = build()) {
+                ggml_backend_sched_reserve_size(sched.get(), gf, sizes.data());
+            }
         }
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
@@ -1300,10 +1373,10 @@ ggml_cgraph * llama_context::recover_graph_alloc(llm_graph_result * res, const l
             }
             size_t free = 0, total = 0;
             ggml_backend_dev_memory(dev, &free, &total);
-            LLAMA_LOG_WARN("%s: %s needs a compute buffer of %.1f MiB, %.1f MiB free\n", __func__, ggml_backend_dev_name(dev),
-                    sizes[i]/1048576.0, free/1048576.0);
-            if (sizes[i] > free) {
-                need = std::max(need, sizes[i] - free);
+            LLAMA_LOG_WARN("%s: %s needs a compute buffer of %.1f MiB and %.1f MiB for its pools, %.1f MiB free\n", __func__,
+                    ggml_backend_dev_name(dev), sizes[i]/1048576.0, regrow/1048576.0, free/1048576.0);
+            if (sizes[i] + regrow > free) {
+                need = std::max(need, sizes[i] + regrow - free);
             }
         }
     }
@@ -1324,15 +1397,49 @@ ggml_cgraph * llama_context::recover_graph_alloc(llm_graph_result * res, const l
         if (!any) {
             break; // no such step on any backend
         }
+        if (step == 0) {
+            regrow += bytes; // the idle contexts' pools grow back too, when those contexts run
+        }
         if (bytes == 0) {
             continue;
         }
+        gf_short = nullptr;
         if (ggml_cgraph * gf = rebuild()) {
-            LLAMA_LOG_WARN("%s: recovered at step %d (%.1f MiB missing)\n", __func__, step, need/1048576.0);
-            return gf;
+            if (counts(gf)) {
+                done();
+                LLAMA_LOG_WARN("%s: recovered at step %d (%.1f MiB missing)\n", __func__, step, need/1048576.0);
+                return gf;
+            }
         }
     }
+
+    if (gf_short) {
+        // nothing left to release: the graph runs (failing the batch would drop the request), and a pool growth may still
+        // take memory from a context that is idle by then. In the MoE prefill mode the mode ends at the next chunk.
+        done();
+        if (moe_prefill_mode) {
+            moe_prefill_unfit = true;
+        }
+        LLAMA_LOG_WARN("%s: no step left: this graph runs with %.1f MiB free for %.1f MiB of pools that grow back%s\n", __func__,
+                device_free_min()/1048576.0, regrow/1048576.0,
+                moe_prefill_mode ? "; the MoE prefill mode ends at the next chunk, prompts run at ubatch n_ubatch from now on" : "");
+        return gf_short;
+    }
     return nullptr;
+}
+
+size_t llama_context::device_free_min() const {
+    size_t res = SIZE_MAX;
+    for (const auto & be : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(be.get());
+        if (!moe_cache_dev(dev)) {
+            continue;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        res = std::min(res, free);
+    }
+    return res;
 }
 
 void llama_context::apply_compute_buf_floors() {
@@ -1397,7 +1504,7 @@ bool llama_context::moe_cache_restore() {
 
     // room for the pools: what the last generation ended with, less what is still held (other contexts' pools were not trimmed)
     const size_t pools_now = device_pools_size();
-    const size_t room      = moe_pool_room > pools_now ? moe_pool_room - pools_now : 0;
+    const size_t room      = std::max(moe_pool_room > pools_now ? moe_pool_room - pools_now : 0, g_moe_recovery_margin.load());
     const size_t keep      = moe_decode_compute + room;
     for (auto & be : backends) {
         ggml_backend_dev_t dev = ggml_backend_get_device(be.get());

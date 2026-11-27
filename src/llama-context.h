@@ -454,12 +454,14 @@ private:
     std::atomic<size_t> moe_pressure_need { 0 };         // a device allocation failed since the last restore: bytes asked for (at least 1)
     size_t moe_decode_compute     = 0;                   // device compute buffers of the last reserve outside the prefill mode
     size_t moe_pool_room          = 0;                   // largest device pools seen at the end of a generation
+    size_t moe_prefill_pools      = 0;                   // largest device pools (every context) at the end of a MoE prefill mode
     bool   moe_oom_handler        = false;               // registered with the device backends
 
     size_t moe_cache_give_back(ggml_backend_dev_t dev, size_t need);
 
     // A compute buffer could not grow for the graph of a ubatch (process_ubatch): take device memory back step by step
-    // and build + allocate the graph again after each step. nullptr when nothing gave enough back.
+    // and build + allocate the graph again after each step; a step only counts when the pools released so far fit back
+    // beside the buffer. nullptr when nothing gave enough back for the buffer itself.
     ggml_cgraph * recover_graph_alloc(llm_graph_result * res, const llm_graph_params & gparams);
     int n_diag_alloc = 0; // diag: small-ubatch graphs allocated (LLAMA_DIAG_ALLOC_FAIL)
 
@@ -470,6 +472,7 @@ private:
     void apply_compute_buf_floors();
     void record_compute_buf_floors();
     size_t device_pools_size() const;
+    size_t device_free_min() const; // the least free memory over this context's GPU devices
     bool   moe_cache_restore();
     bool   moe_cache_rebuild(size_t size, const char * why);
 
