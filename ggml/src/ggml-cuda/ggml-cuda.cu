@@ -6462,6 +6462,7 @@ struct ggml_backend_cuda_device_context {
     std::string description;
     std::string pci_bus_id;
     int op_offload_min_batch_size;
+    std::atomic<int> type { -1 }; // the ggml_backend_dev_type, once it was read (see ggml_backend_cuda_device_get_type)
 };
 
 static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
@@ -6593,12 +6594,21 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
 
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
+    // a device does not change its type, and the question is not rare: the MoE hybrid asks it for every layer of every
+    // graph it splits, the MoE prefill mode at every switch. cudaGetDeviceProperties took 0.6 ms a call there
+    // (measured: 51 ms of a 55 ms reserve of two 40-layer graphs), so it is asked once per device
+    int type = ctx->type.load(std::memory_order_relaxed);
+    if (type < 0) {
+        cudaDeviceProp prop;
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
 
-    return prop.integrated
-        ? GGML_BACKEND_DEVICE_TYPE_IGPU
-        : GGML_BACKEND_DEVICE_TYPE_GPU;
+        type = prop.integrated
+            ? GGML_BACKEND_DEVICE_TYPE_IGPU
+            : GGML_BACKEND_DEVICE_TYPE_GPU;
+        ctx->type.store(type, std::memory_order_relaxed);
+    }
+
+    return (enum ggml_backend_dev_type) type;
 }
 
 static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
