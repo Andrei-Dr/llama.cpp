@@ -623,6 +623,16 @@ void ggml_cuda_graph_budget_release() {
     }
 }
 
+// a device buffer was freed (a MoE cache that gave way or shrank, a compute buffer, a KV cache): memory released by the
+// application re-opens a FULL budget too. Only the state changes here; the next graph that wants an executable measures
+// once (ggml_cuda_graph_headroom_ok), so nothing is queried on this path
+static void ggml_cuda_graph_budget_release_device(int device) {
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        int full = GGML_CUDA_GRAPH_BUDGET_FULL;
+        ggml_cuda_graph_budget_states[device].compare_exchange_strong(full, GGML_CUDA_GRAPH_BUDGET_STALE, std::memory_order_relaxed);
+    }
+}
+
 // after a graph was captured: measure once, FULL below the headroom (one line per OPEN -> FULL transition)
 static void ggml_cuda_graph_budget_update(int device, size_t n_graphs) {
     if (!ggml_cuda_graph_budget_active()) {
@@ -1422,7 +1432,13 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    const int device = ctx->device;
     delete ctx;
+#ifdef USE_CUDA_GRAPH
+    ggml_cuda_graph_budget_release_device(device); // the memory is back: a FULL graph budget measures again
+#else
+    GGML_UNUSED(device);
+#endif // USE_CUDA_GRAPH
 }
 
 static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
