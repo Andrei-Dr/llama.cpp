@@ -846,16 +846,16 @@ static bool llama_moe_upload_ahead_enabled() {
     return enabled;
 }
 
-// a device a MoE cache can live on (llama_moe_cache takes the same two types). An accelerator backend (BLAS) is a device
-// too, with no memory of its own: it reports 0 bytes free, and counting it left no room for any cache
-// Once a recovery ran (recover_graph_alloc), every MoE cache restore of the process leaves at least this much device
-// memory free beside the compute buffers: at least 64 MiB, or the pools the recovery released (they grow back to about
-// their size; the larger value stays). Process-wide like the device it describes: the recovering context (e.g. a draft)
-// is often not the one that owns the cache.
+// Room for pools that every MoE cache restore of the process leaves beside the compute buffers, once a recovery
+// (recover_graph_alloc) found that the pools it released would not grow back beside the rebuilt buffer: the measured pool
+// bytes that recovery released (they grow back to about their size). A recovery whose first rebuilt graph fit together
+// with its pools does not raise it, and the diag add (LLAMA_DIAG_REGROW_MIB) is never part of it. The restore subtracts
+// the pools held at that time (moe_cache_restore). Process-wide like the device it describes: the recovering context
+// (e.g. a draft) is often not the one that owns the cache. Monotonic: the larger value stays.
 static std::atomic<size_t> g_moe_recovery_margin { 0 };
 
 static void llama_moe_recovery_margin_raise(size_t pools) {
-    const size_t want = std::max<size_t>(pools, 64u << 20);
+    const size_t want = pools;
     size_t prev = g_moe_recovery_margin.load();
     while (prev < want && !g_moe_recovery_margin.compare_exchange_weak(prev, want)) {
     }
@@ -868,6 +868,8 @@ static size_t llama_diag_regrow() {
     return bytes;
 }
 
+// a device a MoE cache can live on (llama_moe_cache takes the same two types). An accelerator backend (BLAS) is a device
+// too, with no memory of its own: it reports 0 bytes free, and counting it left no room for any cache
 static bool moe_cache_dev(ggml_backend_dev_t dev) {
     if (!dev) {
         return false;
@@ -1330,7 +1332,9 @@ ggml_cgraph * llama_context::recover_graph_alloc(llm_graph_result * res, const l
     const size_t pools_before = device_pools_size();
     trim_device_pools();
     const size_t pools_after = device_pools_size();
-    size_t regrow = (pools_before > pools_after ? pools_before - pools_after : 0) + llama_diag_regrow();
+    size_t released = pools_before > pools_after ? pools_before - pools_after : 0; // measured pool bytes, no diag add
+    size_t regrow   = released + llama_diag_regrow();
+    bool   rejected = false; // a rebuilt graph was refused because its pools would not grow back
 
     ggml_cgraph * gf_short = nullptr; // allocated, but the released pools would not fit back beside it
     auto counts = [&](ggml_cgraph * gf) -> bool {
@@ -1341,11 +1345,15 @@ ggml_cgraph * llama_context::recover_graph_alloc(llm_graph_result * res, const l
         LLAMA_LOG_WARN("%s: the compute buffer fits, but the %.1f MiB of pools released for it would not grow back (%.1f MiB free): next step\n",
                 __func__, regrow/1048576.0, free/1048576.0);
         gf_short = gf;
+        rejected = true;
         return false;
     };
     auto done = [&]() {
-        // every later cache restore leaves this much room beside the compute buffers (moe_cache_restore)
-        llama_moe_recovery_margin_raise(regrow);
+        // only a recovery that had a step refused for its pools: every later cache restore leaves room for the pool bytes
+        // it measured (moe_cache_restore); the diag add only decides the steps
+        if (rejected) {
+            llama_moe_recovery_margin_raise(released);
+        }
     };
 
     if (ggml_cgraph * gf = rebuild()) {
@@ -1398,7 +1406,8 @@ ggml_cgraph * llama_context::recover_graph_alloc(llm_graph_result * res, const l
             break; // no such step on any backend
         }
         if (step == 0) {
-            regrow += bytes; // the idle contexts' pools grow back too, when those contexts run
+            released += bytes; // the idle contexts' pools grow back too, when those contexts run
+            regrow   += bytes;
         }
         if (bytes == 0) {
             continue;
@@ -1502,9 +1511,12 @@ bool llama_context::moe_cache_restore() {
         why  = "a device allocation failed beside it";
     }
 
-    // room for the pools: what the last generation ended with, less what is still held (other contexts' pools were not trimmed)
+    // room for the pools: what the last generation ended with, and at least what a recovery measured growing back
+    // (g_moe_recovery_margin), each less what is still held (other contexts' pools were not trimmed): held pools are
+    // outside `free` already and are not reserved twice
     const size_t pools_now = device_pools_size();
-    const size_t room      = std::max(moe_pool_room > pools_now ? moe_pool_room - pools_now : 0, g_moe_recovery_margin.load());
+    const size_t margin    = g_moe_recovery_margin.load();
+    const size_t room      = std::max(moe_pool_room > pools_now ? moe_pool_room - pools_now : 0, margin > pools_now ? margin - pools_now : 0);
     const size_t keep      = moe_decode_compute + room;
     for (auto & be : backends) {
         ggml_backend_dev_t dev = ggml_backend_get_device(be.get());
