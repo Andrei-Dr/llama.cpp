@@ -2385,6 +2385,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
                float   post_exp_norm_eps) const {
+    llama_diag_scope diag_ffn(0); // diag
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2546,9 +2547,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    llama_diag_us[1] += ggml_time_us() - diag_ffn.t0; // diag
+    const int64_t t_diag_cache = ggml_time_us();
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+    llama_diag_us[2] += ggml_time_us() - t_diag_cache;
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2557,6 +2561,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     llama_moe_hybrid_lookup hybrid;
     if (moe_hybrid != nullptr && cache.slots == nullptr && !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b) {
         // the expert input is a view, it joins the split of the tensor it views instead of opening the device chain
+        llama_diag_scope diag_hyb(3); // diag
         ggml_build_forward_expand(gf, cur);
         hybrid = moe_hybrid->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
     }
