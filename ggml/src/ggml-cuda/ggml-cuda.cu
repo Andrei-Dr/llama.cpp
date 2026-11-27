@@ -666,7 +666,7 @@ static size_t ggml_cuda_oom_release_executables(ggml_backend_cuda_context * ctx,
 static const int GGML_CUDA_OOM_STEPS = 3;
 
 // diag: forced out-of-memory events, to run the guards without filling the device
-//   GGML_CUDA_DIAG_OOM_GRAPH=N:K  the N-th CUDA graph instantiation after the first pool trim (ggml_backend_cuda_trim_pools)
+//   GGML_CUDA_DIAG_OOM_GRAPH=N:K[:noreclaim]  the N-th CUDA graph instantiation after the first pool trim (ggml_backend_cuda_trim_pools)
 //                                 fails its next K attempts (K > the attempts the reclaim steps make: the chunk runs
 //                                 without a CUDA graph)
 //   GGML_CUDA_DIAG_OOM_CAPTURE=N  the N-th temporary pool allocation inside a CUDA graph capture (VMM pool) runs the
@@ -3860,6 +3860,10 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 // chunk without a CUDA graph (ggml_cuda_graph_evaluate_and_capture). Any other error aborts as before.
 static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * graph, cudaGraphExec_t * handle, cudaGraph_t cuda_graph) {
     static const char * diag_spec = getenv("GGML_CUDA_DIAG_OOM_GRAPH");
+    // diag: a third field, N:K:noreclaim, sends a forced failure straight to the caller's fallback without the reclaim steps
+    // (which make the application give memory back): the run then differs from one without the diag only in the rerun
+    static const bool diag_no_reclaim = diag_spec != nullptr && strstr(diag_spec, ":noreclaim") != nullptr;
+    bool diag_forced = false;
     if (diag_spec != nullptr && ggml_cuda_diag_graph_count >= 0) {
         int n = 0, k = 0;
         if (sscanf(diag_spec, "%d:%d", &n, &k) == 2 && ++ggml_cuda_diag_graph_count == n) {
@@ -3870,6 +3874,7 @@ static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, co
     const auto attempt = [&]() {
         if (ggml_cuda_diag_graph_left.load() > 0 && ggml_cuda_diag_graph_left.fetch_sub(1) > 0) {
             *handle = nullptr;
+            diag_forced = true;
             return (cudaError_t) cudaErrorMemoryAllocation;
         }
         cudaError_t err = cudaGraphInstantiate(handle, cuda_graph, nullptr, nullptr, 0);
@@ -3888,7 +3893,7 @@ static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, co
         return err;
     };
     cudaError_t err = attempt();
-    for (int step = 0; err == cudaErrorMemoryAllocation && step < GGML_CUDA_OOM_STEPS; ++step) {
+    for (int step = 0; err == cudaErrorMemoryAllocation && step < GGML_CUDA_OOM_STEPS && !(diag_forced && diag_no_reclaim); ++step) {
         (void) cudaGetLastError();
         if (ggml_cuda_oom_reclaim(cuda_ctx, cuda_ctx->device, 0, step, graph) > 0) {
             err = attempt();
