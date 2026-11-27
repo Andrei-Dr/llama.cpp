@@ -2142,7 +2142,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     if (sched->diag_fail_alloc > 0) {
         sched->diag_fail_alloc--;
         ggml_backend_sched_synchronize(sched);
-        ggml_gallocr_diag_drop_device_buffers(sched->galloc);
+        ggml_gallocr_free_device_buffers(sched->galloc);
         GGML_LOG_WARN("%s: diag: this graph allocation fails (device compute buffers freed, %d more to fail)\n", __func__, sched->diag_fail_alloc);
         return false;
     }
@@ -2758,6 +2758,13 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         sched->is_reset = true;
     }
     sched->is_alloc = false;
+}
+
+void ggml_backend_sched_free_device_buffers(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_reset(sched);
+    ggml_gallocr_free_device_buffers(sched->galloc);
 }
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {

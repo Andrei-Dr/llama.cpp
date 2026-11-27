@@ -533,7 +533,7 @@ ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
     return ggml_gallocr_new_n(&buft, 1);
 }
 
-void ggml_gallocr_diag_drop_device_buffers(ggml_gallocr_t galloc) {
+void ggml_gallocr_free_device_buffers(ggml_gallocr_t galloc) {
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] != NULL && !ggml_backend_buft_is_host(galloc->bufts[i])) {
             // a buffer type shared by two backends is one buffer: free it once

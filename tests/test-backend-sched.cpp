@@ -1051,6 +1051,113 @@ static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 }
 
 
+// ggml_backend_sched_free_device_buffers: the device compute buffer is given back, the host compute buffer and the
+// scheduler stay, and the next graph allocates the device buffer again and computes the same values.
+//   a = 1 + 1 (device), h = w + w (CPU), d = a + h (device), r = d + h (CPU), m = d + r (device)
+static test_result test_free_device_buffers(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len, bool use_device_host_buft) {
+    const std::vector<ggml_backend_t> backends = { gpu, cpu };
+    const size_t graph_size = 64;
+
+    backend_consts consts(backends, tensor_len);
+
+    ggml_init_params params_w = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_w(ggml_init(params_w));
+    ggml_tensor * w = ggml_new_tensor_1d(ctx_w.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(w, "w_host");
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors(ctx_w.get(), cpu));
+    GGML_ASSERT(buf_w != nullptr);
+    ggml_backend_buffer_set_usage(buf_w.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    {
+        std::vector<float> data(tensor_len, 1.0f);
+        ggml_backend_tensor_set(w, data.data(), 0, ggml_nbytes(w));
+    }
+
+    const bool device_is_host = ggml_backend_buft_is_host(ggml_backend_get_default_buffer_type(gpu));
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    size_t size_dev = 0, size_host = 0;
+    for (int round = 0; round < 4; round++) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_size, /*grads =*/ false);
+
+        struct pinned { ggml_tensor * t; ggml_backend_t backend; };
+        std::vector<pinned> nodes;
+        auto add = [&](ggml_tensor * x, ggml_tensor * y, ggml_backend_t backend, const char * name) {
+            ggml_tensor * t = ggml_add(ctx.get(), x, y);
+            ggml_set_name(t, name);
+            ggml_build_forward_expand(gf, t);
+            nodes.push_back({ t, backend });
+            return t;
+        };
+        ggml_tensor * a = add(consts.one[0], consts.one[0], gpu, "a"); // 2
+        ggml_tensor * h = add(w, w, cpu, "h");                         // 2
+        ggml_tensor * d = add(a, h, gpu, "d");                         // 4
+        ggml_tensor * r = add(d, h, cpu, "r");                         // 6
+        ggml_tensor * m = add(d, r, gpu, "m");                         // 10
+        ggml_set_output(m);
+
+        if (!backend_supports_op(gpu, a)) {
+            return skip("%s does not support %s", ggml_backend_name(gpu), ggml_op_name(a->op));
+        }
+
+        ggml_backend_sched_reset(sched.get());
+        for (const pinned & n : nodes) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), n.t, n.backend);
+        }
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("round %d: failed to allocate the graph", round);
+        }
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("round %d: failed to compute the graph", round);
+        }
+
+        std::vector<float> data(tensor_len);
+        ggml_backend_tensor_get(m, data.data(), 0, ggml_nbytes(m));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != 10.0f) {
+                return fail("round %d: m[%" PRId64 "] = %f, expected 10", round, i, data[i]);
+            }
+        }
+
+        const size_t dev  = ggml_backend_sched_get_buffer_size(sched.get(), gpu);
+        const size_t host = ggml_backend_sched_get_buffer_size(sched.get(), cpu);
+        if (round == 0) {
+            size_dev  = dev;
+            size_host = host;
+        } else if (dev != size_dev || host != size_host) {
+            return fail("round %d: buffer sizes %zu / %zu (device / host), the first graph had %zu / %zu", round, dev, host, size_dev, size_host);
+        }
+
+        // rounds 0 and 2 end with the free, rounds 1 and 3 run on what it left
+        if (round % 2 == 0) {
+            ggml_backend_sched_free_device_buffers(sched.get());
+            const size_t dev_freed  = ggml_backend_sched_get_buffer_size(sched.get(), gpu);
+            const size_t host_freed = ggml_backend_sched_get_buffer_size(sched.get(), cpu);
+            if (host_freed != size_host) {
+                return fail("round %d: the host compute buffer is %zu bytes after the free, it was %zu", round, host_freed, size_host);
+            }
+            if (dev_freed != (device_is_host ? size_dev : 0)) {
+                return fail("round %d: the device compute buffer is %zu bytes after the free (device memory is %s)", round, dev_freed, device_is_host ? "host memory: kept" : "its own: 0 expected");
+            }
+        }
+    }
+
+    if (device_is_host) {
+        note("the device compute buffer is host memory here: nothing to free, the values are checked");
+    }
+    return TEST_OK;
+}
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -1106,6 +1213,11 @@ int main(int argc, char ** argv) {
             for (int tensor_len : { 2, 4096, 1 << 20 }) {
                 case_begin("test_prefetch_lookahead               %-8s tensor_len = %7d", name_backend, tensor_len);
                 case_end(test_prefetch_lookahead(backend, cpu, tensor_len, 8, use_device_host_buft));
+            }
+
+            for (int tensor_len : { 2, 4096, 1 << 20 }) {
+                case_begin("test_free_device_buffers              %-8s tensor_len = %7d", name_backend, tensor_len);
+                case_end(test_free_device_buffers(backend, cpu, tensor_len, use_device_host_buft));
             }
 
             log_maybe("\n");
