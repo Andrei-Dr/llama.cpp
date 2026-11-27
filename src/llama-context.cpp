@@ -1132,9 +1132,17 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
 
     // leave: free the scheduler (its compute buffers only grow) and the pools the prefill grew, then the cache comes back
     // the scheduler is reserved again by the caller, with the cache in its graphs
+    // LLAMA_MOE_PREFILL_KEEP_HOST=1: only its device compute buffers are freed. The host compute buffer is pinned memory
+    // (0.24 ms per MiB to allocate, measured): freed here it is allocated again by the reserve that follows and once
+    // more, larger, by the next prefill. Kept, it stays at the size the prefill reserved.
+    static const bool keep_host = getenv("LLAMA_MOE_PREFILL_KEEP_HOST") && atoi(getenv("LLAMA_MOE_PREFILL_KEEP_HOST")) != 0;
     auto leave = [&]() {
         moe_prefill_mode   = false;
-        sched.reset();
+        if (keep_host && sched) {
+            ggml_backend_sched_free_device_buffers(sched.get());
+        } else {
+            sched.reset();
+        }
         sched_need_reserve = true;
         trim_device_pools();
         if (!moe_cache_restore()) {

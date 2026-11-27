@@ -384,6 +384,11 @@ extern "C" {
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
+    // Reset, and free the compute buffers that are not in host memory: the device memory is given back, the scheduler
+    // and its host compute buffers stay (pinned host memory is slow to allocate). The next reserve or graph allocation
+    // allocates the device buffers again at the size it needs, so this is also how a device compute buffer shrinks.
+    GGML_API void                 ggml_backend_sched_free_device_buffers(ggml_backend_sched_t sched);
+
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
