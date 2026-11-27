@@ -550,9 +550,12 @@ typedef size_t (*ggml_backend_cuda_oom_handler_t)(ggml_backend_dev_t dev, size_t
 //   OPEN  new executables are admitted
 //   FULL  below the headroom: a graph without executables runs directly
 //   STALE executables were destroyed or pools released since FULL: the next graph that wants one measures once
-// Active: GGML_CUDA_GRAPH_HEADROOM_MIB=N (N > 0) from the start; unset: from the first device out-of-memory event of the
-// process (a pool growth, an instantiation or a compute buffer that needed memory back), with a headroom of 32 MiB, so a
-// process that never runs out behaves exactly as without the budget (no measurement, no denied capture); 0: never.
+// Active: GGML_CUDA_GRAPH_HEADROOM_MIB=N (N > 0) from the start; unset: from the first terminal out-of-memory event of an
+// executable in the process, with a headroom of 32 MiB: an instantiation that still fails after every reclaim step (the
+// chunk runs without a CUDA graph), an executable update that ran out of memory, or a pool growth inside a capture that
+// had to release executables. A reclaim that resolves a plain pool growth or a compute buffer recovery does not arm it,
+// so a process whose executables never run out behaves exactly as without the budget (no measurement, no denied
+// capture); 0: never.
 // Caveat: kernels that pick a variant by whether graphs are enabled (argsort, mean) keep the graphs-on variant.
 enum ggml_cuda_graph_budget_state : int { GGML_CUDA_GRAPH_BUDGET_OPEN = 0, GGML_CUDA_GRAPH_BUDGET_FULL = 1, GGML_CUDA_GRAPH_BUDGET_STALE = 2 };
 static std::atomic<int>  ggml_cuda_graph_budget_states[GGML_CUDA_MAX_DEVICES];
@@ -580,7 +583,7 @@ static bool ggml_cuda_graph_budget_active() {
     return cfg.headroom > 0 && (cfg.eager || ggml_cuda_graph_budget_armed.load(std::memory_order_relaxed));
 }
 
-// a device out-of-memory event: the budget is active from now on
+// a terminal out-of-memory event of an executable (see above): the budget is active from now on
 static void ggml_cuda_graph_budget_arm() {
     const ggml_cuda_graph_budget_config & cfg = ggml_cuda_graph_budget_cfg();
     if (cfg.headroom > 0 && !cfg.eager && !ggml_cuda_graph_budget_armed.exchange(true)) {
@@ -666,7 +669,6 @@ static int ggml_cuda_diag_capture_count = 0;
 // keep: the CUDA graph being captured, its executables stay
 static size_t ggml_cuda_oom_reclaim(ggml_backend_cuda_context * self, int device, size_t need, int step, const ggml_cuda_graph * keep = nullptr) {
 #ifdef USE_CUDA_GRAPH
-    ggml_cuda_graph_budget_arm();
 #if defined(GGML_USE_HIP)
     GGML_UNUSED(self);
     GGML_UNUSED(need);
@@ -931,8 +933,10 @@ static CUresult ggml_cuda_pool_grow_in_capture(ggml_backend_cuda_context & ctx, 
     if (capture == cudaStreamCaptureStatusNone) {
         return CUDA_ERROR_OUT_OF_MEMORY; // outside a capture the reclaim steps ran already
     }
-    ggml_cuda_graph_budget_arm();
     const size_t n = ggml_cuda_oom_release_executables(&ctx, ctx.cuda_graph_capturing);
+    if (n > 0) {
+        ggml_cuda_graph_budget_arm(); // executables had to go: a terminal event
+    }
     CUresult created = CUDA_ERROR_OUT_OF_MEMORY;
     for (int i = 0; n > 0 && i < 100; ++i) {
         created = create();
@@ -3902,6 +3906,9 @@ static bool ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &errorNode, &result_info);
 #endif // CUDART_VERSION >= 12000
 
+    if (stat == cudaErrorMemoryAllocation) {
+        ggml_cuda_graph_budget_arm(); // the update ran out of device memory: a terminal event, re-instantiated below
+    }
     if (stat == cudaErrorGraphExecUpdateFailure || stat == cudaErrorMemoryAllocation) {
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
