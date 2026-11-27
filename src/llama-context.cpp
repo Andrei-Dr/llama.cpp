@@ -1192,9 +1192,11 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
     const bool stay = stay_on && moe_prefill_mode && (int64_t) n_tokens_all > moe_cache->max_batch();
 
     const bool want_big = cparams.n_ubatch_prefill > 0 && (n_tokens_all > cparams.n_ubatch || stay) && !moe_prefill_unfit;
-    // a batch that is no prompt chunk (generation, a draft check) ends the prompt, as it ends the mode: a prompt that was
-    // refused the mode for the room of its pools (moe_prefill_skip) ran at n_ubatch, the next prompt is evaluated again
-    if (!want_big) {
+    // a batch that would end the mode ends the prompt: a prompt that was refused the mode (moe_prefill_skip) ran at
+    // n_ubatch, the next prompt is evaluated again. A chunk the cache could not serve anyway is the same prompt, as for
+    // the mode (stay): the server's chunks of n_ubatch tokens or less before the prompt's end keep the skip
+    const bool skip_stay = stay_on && moe_prefill_skip && (int64_t) n_tokens_all > moe_cache->max_batch();
+    if (!want_big && !skip_stay) {
         moe_prefill_skip = false;
     }
     const bool big = want_big && !moe_prefill_skip;
@@ -1277,6 +1279,8 @@ void llama_context::moe_prefill_switch(uint32_t n_tokens_all) {
                 } else {
                     moe_prefill_unfit = true;
                 }
+                // never entered: leave() must not record the pools held now as those of a prefill (moe_prefill_pools)
+                moe_prefill_mode = false;
                 leave();
             }
         } else {
