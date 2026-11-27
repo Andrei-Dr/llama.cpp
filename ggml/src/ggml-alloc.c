@@ -944,9 +944,9 @@ static bool ggml_gallocr_reserve_n_impl(
         if (alloc->n_chunks == 0 && ggml_dyn_tallocr_new_chunk(alloc, 0) < 0) {
             continue;
         }
-        const size_t floor = MIN(galloc->min_sizes[i], alloc->max_chunk_size);
-        if (alloc->chunks[0]->max_size < floor) {
-            alloc->chunks[0]->max_size = floor;
+        const size_t min_size = MIN(galloc->min_sizes[i], alloc->max_chunk_size);
+        if (alloc->chunks[0]->max_size < min_size) {
+            alloc->chunks[0]->max_size = min_size;
         }
     }
 

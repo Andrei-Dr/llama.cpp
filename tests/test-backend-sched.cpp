@@ -1270,15 +1270,15 @@ static test_result test_buffer_min_size(ggml_backend_t gpu, ggml_backend_t cpu, 
         return fail("floor 1: device compute buffer %zu bytes, %zu without a floor", ggml_backend_sched_get_buffer_size(sched.get(), gpu), size_dev);
     }
 
-    const size_t floor = size_dev + (1u << 20);
-    ggml_backend_sched_set_buffer_min_size(sched.get(), gpu, floor);
+    const size_t floor_size = size_dev + (1u << 20);
+    ggml_backend_sched_set_buffer_min_size(sched.get(), gpu, floor_size);
 
     // the next reserve takes the floor
     if (!reserve()) {
-        return fail("the reserve with a floor of %zu bytes failed", floor);
+        return fail("the reserve with a floor of %zu bytes failed", floor_size);
     }
-    if (ggml_backend_sched_get_buffer_size(sched.get(), gpu) < floor) {
-        return fail("reserve: device compute buffer %zu bytes, below its floor of %zu", ggml_backend_sched_get_buffer_size(sched.get(), gpu), floor);
+    if (ggml_backend_sched_get_buffer_size(sched.get(), gpu) < floor_size) {
+        return fail("reserve: device compute buffer %zu bytes, below its floor of %zu", ggml_backend_sched_get_buffer_size(sched.get(), gpu), floor_size);
     }
     if (ggml_backend_sched_get_buffer_size(sched.get(), cpu) != size_host) {
         return fail("reserve: host compute buffer %zu bytes, it was %zu (its floor is not set)", ggml_backend_sched_get_buffer_size(sched.get(), cpu), size_host);
@@ -1292,15 +1292,15 @@ static test_result test_buffer_min_size(ggml_backend_t gpu, ggml_backend_t cpu, 
     if ((res = run("after the free")) != TEST_OK) {
         return res;
     }
-    if (ggml_backend_sched_get_buffer_size(sched.get(), gpu) < floor) {
-        return fail("reallocation: device compute buffer %zu bytes, below its floor of %zu", ggml_backend_sched_get_buffer_size(sched.get(), gpu), floor);
+    if (ggml_backend_sched_get_buffer_size(sched.get(), gpu) < floor_size) {
+        return fail("reallocation: device compute buffer %zu bytes, below its floor of %zu", ggml_backend_sched_get_buffer_size(sched.get(), gpu), floor_size);
     }
 
     // a size-only reserve (what a recovery measures with, ggml_backend_sched_reserve_size) reports the floor too
     build();
     ggml_backend_sched_reserve_size(sched.get(), gf, sizes.data());
-    if (sizes[0] < floor) {
-        return fail("size-only reserve: device %zu bytes, below its floor of %zu", sizes[0], floor);
+    if (sizes[0] < floor_size) {
+        return fail("size-only reserve: device %zu bytes, below its floor of %zu", sizes[0], floor_size);
     }
     if (sizes[1] != sizes_plain[1]) {
         return fail("size-only reserve: host %zu bytes, %zu without a floor (its floor is not set)", sizes[1], sizes_plain[1]);

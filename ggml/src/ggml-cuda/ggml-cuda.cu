@@ -671,9 +671,14 @@ static const int GGML_CUDA_OOM_STEPS = 3;
 //                                 without a CUDA graph)
 //   GGML_CUDA_DIAG_OOM_CAPTURE=N  the N-th temporary pool allocation inside a CUDA graph capture (VMM pool) runs the
 //                                 in-capture growth path with a one-page probe allocation (released at once)
-static int ggml_cuda_diag_graph_count = -1; // instantiations since the first trim, -1 before it
-static int ggml_cuda_diag_graph_left  = 0;
-static int ggml_cuda_diag_capture_count = 0;
+// atomics: the target and a draft context run on two threads
+static std::atomic<int> ggml_cuda_diag_graph_count { -1 }; // instantiations since the first trim, -1 before it
+#ifdef USE_CUDA_GRAPH
+static std::atomic<int> ggml_cuda_diag_graph_left { 0 };
+#endif // USE_CUDA_GRAPH
+#if defined(GGML_USE_VMM) && defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static std::atomic<int> ggml_cuda_diag_capture_count { 0 };
+#endif
 
 // returns the bytes given back at this step (the number of executables at step 2), 0 when there was nothing to take
 // keep: the CUDA graph being captured, its executables stay
@@ -956,7 +961,10 @@ static CUresult ggml_cuda_pool_grow_in_capture(ggml_backend_cuda_context & ctx, 
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     GGML_LOG_WARN("%s: device %d out of memory growing a pool by %.1f MiB inside a CUDA graph capture: released %zu CUDA graph executables of this context, %s\n",
-            __func__, device, size/1048576.0, n, created == CUDA_SUCCESS ? "the growth went through" : "nothing left to take back");
+            __func__, device, size/1048576.0, n,
+            created == CUDA_SUCCESS ? "the growth went through" : n > 0 ? "the growth still failed after the released memory was polled for" : "nothing left to take back");
+    // FULL also over the graphs just emptied: memory is short. The next release (a pool trim, a freed buffer, released
+    // executables) makes it STALE, and the next graph that wants an executable measures again
     ggml_cuda_graph_budget_full(device);
     return created;
 }
@@ -3860,8 +3868,7 @@ static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, co
         }
     }
     const auto attempt = [&]() {
-        if (ggml_cuda_diag_graph_left > 0) {
-            ggml_cuda_diag_graph_left--;
+        if (ggml_cuda_diag_graph_left.load() > 0 && ggml_cuda_diag_graph_left.fetch_sub(1) > 0) {
             *handle = nullptr;
             return (cudaError_t) cudaErrorMemoryAllocation;
         }
@@ -3905,6 +3912,7 @@ static bool ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
             GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
         }
         CUDA_CHECK(cudaGraphExecDestroy(instance));
+        instance.handle = nullptr; // no destroyed handle across the reclaim steps of the instantiation
         const bool ok = ggml_cuda_graph_instantiate(cuda_ctx, graph, &instance.handle, cuda_graph);
         instance.clusters = std::move(clusters);
         return ok;
@@ -7632,8 +7640,9 @@ static void ggml_backend_cuda_trim_pools(ggml_backend_t backend) {
     }
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     std::lock_guard<std::mutex> computing(ctx->compute_mutex); // a reclaim from another thread may be releasing them too
-    if (ggml_cuda_diag_graph_count < 0) {
-        ggml_cuda_diag_graph_count = 0; // diag: GGML_CUDA_DIAG_OOM_GRAPH counts from the first trim
+    {
+        int before = -1; // diag: GGML_CUDA_DIAG_OOM_GRAPH counts from the first trim
+        ggml_cuda_diag_graph_count.compare_exchange_strong(before, 0);
     }
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaDeviceSynchronize());

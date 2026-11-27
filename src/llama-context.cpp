@@ -1471,23 +1471,23 @@ void llama_context::apply_compute_buf_floors() {
         return;
     }
     // every backend, 0 included: a scheduler kept across a mode switch must not keep the other mode's floor
-    const std::vector<size_t> & floor = compute_buf_floor[moe_prefill_mode ? 1 : 0];
+    const std::vector<size_t> & floors = compute_buf_floor[moe_prefill_mode ? 1 : 0];
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-        ggml_backend_sched_set_buffer_min_size(sched.get(), backend_ptrs[i], i < floor.size() ? floor[i] : 0);
+        ggml_backend_sched_set_buffer_min_size(sched.get(), backend_ptrs[i], i < floors.size() ? floors[i] : 0);
     }
 }
 
 // after a recovery (recover_graph_alloc): the buffer sizes this graph needed become the floor of every later reserve of the
 // mode, and of the reallocations of the scheduler that is current now
 void llama_context::record_compute_buf_floors() {
-    std::vector<size_t> & floor = compute_buf_floor[moe_prefill_mode ? 1 : 0];
-    floor.resize(backend_ptrs.size(), 0);
+    std::vector<size_t> & floors = compute_buf_floor[moe_prefill_mode ? 1 : 0];
+    floors.resize(backend_ptrs.size(), 0);
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         const size_t sz = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
-        if (sz > floor[i]) {
+        if (sz > floors[i]) {
             LLAMA_LOG_WARN("%s: %s compute buffer floor %.2f MiB from now on (%s)\n", __func__,
                     ggml_backend_name(backend_ptrs[i]), sz/1048576.0, moe_prefill_mode ? "MoE prefill mode" : "generation");
-            floor[i] = sz;
+            floors[i] = sz;
         }
     }
     apply_compute_buf_floors();
