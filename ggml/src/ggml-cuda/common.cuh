@@ -1431,6 +1431,10 @@ struct ggml_backend_cuda_context {
 
     // Check if any CUDA graph has an instance for this context
     bool any_cuda_graph_has_instance() const;
+
+    // the CUDA graph of this context being captured, nullptr outside a capture: a pool growth inside the capture releases
+    // the other executables of the context, never the chunks of this one (ggml_cuda_pool_grow_in_capture)
+    const ggml_cuda_graph * cuda_graph_capturing = nullptr;
 #endif // USE_CUDA_GRAPH
 
     explicit ggml_backend_cuda_context(int device);

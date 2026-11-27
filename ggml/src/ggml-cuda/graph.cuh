@@ -39,11 +39,24 @@ struct ggml_cuda_graph_instance {
 };
 #endif // USE_CUDA_GRAPH
 
+#ifdef USE_CUDA_GRAPH
+// executables were destroyed or pools released: the CUDA graph memory budget measures free memory again before it admits a
+// new executable (ggml-cuda.cu, GGML_CUDA_GRAPH_HEADROOM_MIB)
+void ggml_cuda_graph_budget_release();
+#endif // USE_CUDA_GRAPH
+
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
+        bool any = false;
         for (cudaGraphExec_t instance : instances) {
-            CUDA_CHECK(cudaGraphExecDestroy(instance));
+            if (instance != nullptr) {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+                any = true;
+            }
+        }
+        if (any) {
+            ggml_cuda_graph_budget_release();
         }
     }
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
