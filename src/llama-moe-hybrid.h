@@ -28,16 +28,6 @@ struct llm_graph_context;
 // host weights (GGML_OP_OFFLOAD_MIN_BATCH); the CPU part is then pinned to the CPU. Not in MoE prefill mode, where the
 // MoE cache is suspended and the hybrid stands back: there the offload threshold decides as before.
 
-// diag: time per section of the graph build, in us (reset and printed by llama_context::sched_reserve)
-// 0 build_moe_ffn | 1 before the lookups | 2 the MoE cache's lookup | 3 the hybrid's lookup | 4 .. 7 inside the hybrid's
-// lookup: the checks and the device, the supports_op probes, the offload probe, the ids and their split
-extern int64_t llama_diag_us[8];
-struct llama_diag_scope {
-    int i; int64_t t0;
-    llama_diag_scope(int i) : i(i), t0(ggml_time_us()) {}
-    ~llama_diag_scope() { llama_diag_us[i] += ggml_time_us() - t0; }
-};
-
 struct llama_moe_hybrid_params {
     int64_t n_min         = 33;
     int64_t n_max         = 127;

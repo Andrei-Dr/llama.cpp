@@ -262,11 +262,7 @@ llama_moe_hybrid::~llama_moe_hybrid() {
     }
 }
 
-int64_t llama_diag_us[8] = { 0 }; // diag
-
 llama_moe_hybrid_lookup llama_moe_hybrid::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
-    int64_t t_diag = ggml_time_us(); // diag
-    auto diag = [&](int i) { const int64_t t = ggml_time_us(); llama_diag_us[i] += t - t_diag; t_diag = t; };
     const int32_t il       = layer.il;
     const int64_t n_used   = selected_experts->ne[0];
     const int64_t n_tokens = selected_experts->ne[1];
@@ -310,7 +306,6 @@ llama_moe_hybrid_lookup llama_moe_hybrid::build_lookup(const llm_graph_context &
         return {};
     }
 
-    diag(4);
     // the experts are weights in plain host memory that the device cannot read in place, and not rotated
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         if (w == nullptr) {
@@ -328,7 +323,6 @@ llama_moe_hybrid_lookup llama_moe_hybrid::build_lookup(const llm_graph_context &
         }
     }
 
-    diag(5);
     // a device that offloads such ubatches from host weights takes the whole layer, there is no CPU part to split from;
     // over the offload threshold (LLAMA_MOE_HYBRID_OVER_OFFLOAD) the layer is split all the same, and the CPU part is
     // pinned, or the scheduler would hand it to the device
@@ -348,7 +342,6 @@ llama_moe_hybrid_lookup llama_moe_hybrid::build_lookup(const llm_graph_context &
     if (!splits_size(params, n_tokens, device_offloads)) {
         return {};
     }
-    diag(6);
 
     layer_state & l = layers[il];
     l.n_expert = n_expert;
@@ -382,6 +375,5 @@ llama_moe_hybrid_lookup llama_moe_hybrid::build_lookup(const llm_graph_context &
         ggml_backend_sched_set_tensor_backend(g.sched, t, g.backend_cpu);
         ggml_build_forward_expand(g.gf, t);
     }
-    diag(7);
     return res;
 }

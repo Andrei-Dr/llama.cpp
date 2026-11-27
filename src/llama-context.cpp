@@ -869,7 +869,6 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
     diag_reserve_build_us = diag_reserve_sched_us = 0; // diag
-    std::fill(std::begin(llama_diag_us), std::end(llama_diag_us), 0);
 
     const uint32_t n_seqs = cparams.n_seq_max;
     const uint32_t n_tokens = std::min(cparams.n_ctx, n_ubatch_eff());
@@ -1030,9 +1029,6 @@ void llama_context::sched_reserve() {
     // diag
     LLAMA_LOG_INFO("%s: diag: of the reserve, graph builds %.2f ms, scheduler (split + allocation) %.2f ms\n",
             __func__, diag_reserve_build_us/1000.0, diag_reserve_sched_us/1000.0);
-    LLAMA_LOG_INFO("%s: diag: of the graph builds, build_moe_ffn %.2f ms: before the lookups %.2f, cache lookup %.2f, hybrid lookup %.2f (checks %.2f, probes %.2f, offload probe %.2f, ids %.2f)\n",
-            __func__, llama_diag_us[0]/1000.0, llama_diag_us[1]/1000.0, llama_diag_us[2]/1000.0, llama_diag_us[3]/1000.0,
-            llama_diag_us[4]/1000.0, llama_diag_us[5]/1000.0, llama_diag_us[6]/1000.0, llama_diag_us[7]/1000.0);
 
     if (!moe_prefill_mode) {
         // what a MoE cache that is rebuilt to fit must leave to the scheduler (moe_cache_restore)
