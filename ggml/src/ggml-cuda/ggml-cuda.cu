@@ -652,6 +652,16 @@ static size_t ggml_cuda_oom_release_executables(ggml_backend_cuda_context * ctx,
 
 static const int GGML_CUDA_OOM_STEPS = 3;
 
+// diag: forced out-of-memory events, to run the guards without filling the device
+//   GGML_CUDA_DIAG_OOM_GRAPH=N:K  the N-th CUDA graph instantiation after the first pool trim (ggml_backend_cuda_trim_pools)
+//                                 fails its next K attempts (K > the attempts the reclaim steps make: the chunk runs
+//                                 without a CUDA graph)
+//   GGML_CUDA_DIAG_OOM_CAPTURE=N  the N-th temporary pool allocation inside a CUDA graph capture (VMM pool) runs the
+//                                 in-capture growth path with a one-page probe allocation (released at once)
+static int ggml_cuda_diag_graph_count = -1; // instantiations since the first trim, -1 before it
+static int ggml_cuda_diag_graph_left  = 0;
+static int ggml_cuda_diag_capture_count = 0;
+
 // returns the bytes given back at this step (the number of executables at step 2), 0 when there was nothing to take
 // keep: the CUDA graph being captured, its executables stay
 static size_t ggml_cuda_oom_reclaim(ggml_backend_cuda_context * self, int device, size_t need, int step, const ggml_cuda_graph * keep = nullptr) {
@@ -982,6 +992,32 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         // round up the allocation size to the alignment to ensure that all allocations are aligned for all data types
         const size_t alignment = 128;
         size = alignment * ((size + alignment - 1) / alignment);
+
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        {
+            static const int diag_n = getenv("GGML_CUDA_DIAG_OOM_CAPTURE") ? atoi(getenv("GGML_CUDA_DIAG_OOM_CAPTURE")) : 0;
+            if (diag_n > 0 && ggml_cuda_diag_capture_count < diag_n) {
+                cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+                if (capture != cudaStreamCaptureStatusNone && ++ggml_cuda_diag_capture_count == diag_n) {
+                    GGML_LOG_WARN("%s: diag: pool allocation %d inside a CUDA graph capture takes the out-of-memory path\n", __func__, diag_n);
+                    CUmemAllocationProp prop = {};
+                    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+                    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                    prop.location.id = physical_device;
+                    const CUresult probe = ggml_cuda_pool_grow_in_capture(ctx, device, granularity, [&]() {
+                        CUmemGenericAllocationHandle h;
+                        CUresult r = cuMemCreate(&h, granularity, &prop, 0);
+                        if (r == CUDA_SUCCESS) {
+                            CU_CHECK(cuMemRelease(h));
+                        }
+                        return r;
+                    });
+                    GGML_LOG_WARN("%s: diag: in-capture probe allocation: %s\n", __func__, probe == CUDA_SUCCESS ? "succeeded" : "failed");
+                }
+            }
+        }
+#endif // defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
         size_t avail = pool_size - pool_used;
 
@@ -3795,7 +3831,20 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 // Returns false when the device stays out of memory after every step (*handle is nullptr then): the caller runs the
 // chunk without a CUDA graph (ggml_cuda_graph_evaluate_and_capture). Any other error aborts as before.
 static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * graph, cudaGraphExec_t * handle, cudaGraph_t cuda_graph) {
+    static const char * diag_spec = getenv("GGML_CUDA_DIAG_OOM_GRAPH");
+    if (diag_spec != nullptr && ggml_cuda_diag_graph_count >= 0) {
+        int n = 0, k = 0;
+        if (sscanf(diag_spec, "%d:%d", &n, &k) == 2 && ++ggml_cuda_diag_graph_count == n) {
+            ggml_cuda_diag_graph_left = k;
+            GGML_LOG_WARN("%s: diag: CUDA graph instantiation %d after the first pool trim fails its next %d attempts\n", __func__, n, k);
+        }
+    }
     const auto attempt = [&]() {
+        if (ggml_cuda_diag_graph_left > 0) {
+            ggml_cuda_diag_graph_left--;
+            *handle = nullptr;
+            return (cudaError_t) cudaErrorMemoryAllocation;
+        }
         cudaError_t err = cudaGraphInstantiate(handle, cuda_graph, nullptr, nullptr, 0);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         if (err == cudaSuccess) {
@@ -7560,6 +7609,9 @@ static void ggml_backend_cuda_trim_pools(ggml_backend_t backend) {
     }
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     std::lock_guard<std::mutex> computing(ctx->compute_mutex); // a reclaim from another thread may be releasing them too
+    if (ggml_cuda_diag_graph_count < 0) {
+        ggml_cuda_diag_graph_count = 0; // diag: GGML_CUDA_DIAG_OOM_GRAPH counts from the first trim
+    }
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaDeviceSynchronize());
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
