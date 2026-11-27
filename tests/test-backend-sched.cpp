@@ -1254,6 +1254,13 @@ static test_result test_buffer_min_size(ggml_backend_t gpu, ggml_backend_t cpu, 
     const size_t size_dev  = ggml_backend_sched_get_buffer_size(sched.get(), gpu);
     const size_t size_host = ggml_backend_sched_get_buffer_size(sched.get(), cpu);
 
+    // what a size-only reserve plans without a floor. It resets the scheduler first, so the node pins of build() do not
+    // apply to it and its plan is not the size of the allocated buffers: its own plain size is the reference
+    std::vector<size_t> sizes(backends.size(), 0);
+    build();
+    ggml_backend_sched_reserve_size(sched.get(), gf, sizes.data());
+    const std::vector<size_t> sizes_plain = sizes;
+
     // a floor below the need: nothing changes
     ggml_backend_sched_set_buffer_min_size(sched.get(), gpu, 1);
     if (!reserve()) {
@@ -1287,6 +1294,155 @@ static test_result test_buffer_min_size(ggml_backend_t gpu, ggml_backend_t cpu, 
     }
     if (ggml_backend_sched_get_buffer_size(sched.get(), gpu) < floor) {
         return fail("reallocation: device compute buffer %zu bytes, below its floor of %zu", ggml_backend_sched_get_buffer_size(sched.get(), gpu), floor);
+    }
+
+    // a size-only reserve (what a recovery measures with, ggml_backend_sched_reserve_size) reports the floor too
+    build();
+    ggml_backend_sched_reserve_size(sched.get(), gf, sizes.data());
+    if (sizes[0] < floor) {
+        return fail("size-only reserve: device %zu bytes, below its floor of %zu", sizes[0], floor);
+    }
+    if (sizes[1] != sizes_plain[1]) {
+        return fail("size-only reserve: host %zu bytes, %zu without a floor (its floor is not set)", sizes[1], sizes_plain[1]);
+    }
+    if ((res = run("after the size-only reserve")) != TEST_OK) {
+        return res;
+    }
+
+    // a floor reset to 0 (apply_compute_buf_floors at a mode switch): the plan is the plain size again, and the device
+    // buffer is back at it at its next allocation (a reserve alone never shrinks a buffer, with or without floors)
+    ggml_backend_sched_set_buffer_min_size(sched.get(), gpu, 0);
+    build();
+    ggml_backend_sched_reserve_size(sched.get(), gf, sizes.data());
+    if (sizes[0] != sizes_plain[0]) {
+        return fail("floor 0: size-only reserve reports %zu bytes, %zu without a floor", sizes[0], sizes_plain[0]);
+    }
+    ggml_backend_sched_free_device_buffers(sched.get());
+    if (!reserve()) {
+        return fail("floor 0: the reserve failed");
+    }
+    if (ggml_backend_sched_get_buffer_size(sched.get(), gpu) != size_dev) {
+        return fail("floor 0: device compute buffer %zu bytes, the plain size is %zu", ggml_backend_sched_get_buffer_size(sched.get(), gpu), size_dev);
+    }
+    return run("after the floor reset");
+}
+
+// two backends on one device share its buffer type, and so one compute buffer: the larger floor applies to it, set on
+// either backend, and lowering one floor leaves the other's in force
+//   a = 1 + 1 (device), h = w + w (CPU), m = a + h (device); the second device backend holds no node
+static test_result test_buffer_min_size_shared(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len, bool use_device_host_buft) {
+    ggml_backend_ptr gpu2(ggml_backend_dev_init(ggml_backend_get_device(gpu), nullptr));
+    if (!gpu2) {
+        return skip("a second %s backend could not be created", ggml_backend_name(gpu));
+    }
+    if (ggml_backend_get_default_buffer_type(gpu2.get()) != ggml_backend_get_default_buffer_type(gpu)) {
+        return skip("the two %s backends do not share a buffer type", ggml_backend_name(gpu));
+    }
+    const std::vector<ggml_backend_t> backends = { gpu, gpu2.get(), cpu };
+    const size_t graph_size = 64;
+
+    backend_consts consts({ gpu, cpu }, tensor_len);
+
+    ggml_init_params params_w = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_w(ggml_init(params_w));
+    ggml_tensor * w = ggml_new_tensor_1d(ctx_w.get(), GGML_TYPE_F32, tensor_len);
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors(ctx_w.get(), cpu));
+    GGML_ASSERT(buf_w != nullptr);
+    ggml_backend_buffer_set_usage(buf_w.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    {
+        std::vector<float> data(tensor_len, 1.0f);
+        ggml_backend_tensor_set(w, data.data(), 0, ggml_nbytes(w));
+    }
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    ggml_context_ptr ctx;
+    ggml_cgraph * gf = nullptr;
+    ggml_tensor * m  = nullptr;
+    auto build = [&]() {
+        ggml_init_params params = {
+            /*.mem_size   =*/ graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx.reset(ggml_init(params));
+        gf = ggml_new_graph_custom(ctx.get(), graph_size, /*grads =*/ false);
+        ggml_tensor * a = ggml_add(ctx.get(), consts.one[0], consts.one[0]); // 2
+        ggml_tensor * h = ggml_add(ctx.get(), w, w);                         // 2
+        m = ggml_add(ctx.get(), a, h);                                       // 4
+        ggml_set_output(m);
+        ggml_build_forward_expand(gf, m);
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), a, gpu);
+        ggml_backend_sched_set_tensor_backend(sched.get(), h, cpu);
+        ggml_backend_sched_set_tensor_backend(sched.get(), m, gpu);
+        return a;
+    };
+    if (!backend_supports_op(gpu, build())) {
+        return skip("%s does not support ADD", ggml_backend_name(gpu));
+    }
+    auto run = [&](const char * what) -> test_result {
+        build();
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("%s: failed to allocate the graph", what);
+        }
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("%s: failed to compute the graph", what);
+        }
+        std::vector<float> data(tensor_len);
+        ggml_backend_tensor_get(m, data.data(), 0, ggml_nbytes(m));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != 4.0f) {
+                return fail("%s: m[%" PRId64 "] = %f, expected 4", what, i, data[i]);
+            }
+        }
+        return TEST_OK;
+    };
+    // the shared buffer is reported once, under the first backend of its type
+    auto dev_size = [&]() {
+        return ggml_backend_sched_get_buffer_size(sched.get(), gpu) + ggml_backend_sched_get_buffer_size(sched.get(), gpu2.get());
+    };
+
+    test_result res = run("no floor");
+    if (res != TEST_OK) {
+        return res;
+    }
+    const size_t size_dev = dev_size();
+    const size_t floor_lo = size_dev + (1u << 20);
+    const size_t floor_hi = size_dev + (2u << 20);
+
+    // the floor of the backend without nodes sizes the buffer of the other
+    ggml_backend_sched_set_buffer_min_size(sched.get(), gpu2.get(), floor_hi);
+    ggml_backend_sched_free_device_buffers(sched.get());
+    if ((res = run("floor on the second backend")) != TEST_OK) {
+        return res;
+    }
+    if (dev_size() < floor_hi) {
+        return fail("floor on the second backend: device compute buffer %zu bytes, below %zu", dev_size(), floor_hi);
+    }
+
+    // both set: the larger one
+    ggml_backend_sched_set_buffer_min_size(sched.get(), gpu, floor_lo);
+    ggml_backend_sched_free_device_buffers(sched.get());
+    if ((res = run("both floors")) != TEST_OK) {
+        return res;
+    }
+    if (dev_size() < floor_hi) {
+        return fail("both floors: device compute buffer %zu bytes, below the larger floor %zu", dev_size(), floor_hi);
+    }
+
+    // the larger one reset: the other stays in force, the buffer comes down to it at its next allocation
+    ggml_backend_sched_set_buffer_min_size(sched.get(), gpu2.get(), 0);
+    ggml_backend_sched_free_device_buffers(sched.get());
+    if ((res = run("one floor reset")) != TEST_OK) {
+        return res;
+    }
+    if (dev_size() < floor_lo || dev_size() >= floor_hi) {
+        return fail("one floor reset: device compute buffer %zu bytes, expected at least %zu and below %zu", dev_size(), floor_lo, floor_hi);
     }
     return TEST_OK;
 }
@@ -1356,6 +1512,11 @@ int main(int argc, char ** argv) {
             for (int tensor_len : { 2, 4096, 1 << 20 }) {
                 case_begin("test_buffer_min_size                  %-8s tensor_len = %7d", name_backend, tensor_len);
                 case_end(test_buffer_min_size(backend, cpu, tensor_len, use_device_host_buft));
+            }
+
+            for (int tensor_len : { 2, 4096, 1 << 20 }) {
+                case_begin("test_buffer_min_size_shared           %-8s tensor_len = %7d", name_backend, tensor_len);
+                case_end(test_buffer_min_size_shared(backend, cpu, tensor_len, use_device_host_buft));
             }
 
             log_maybe("\n");
