@@ -12998,6 +12998,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // Qwen3.6-35B-A3B experts (256 experts, top-8): gate / up Q2_K 2048 -> 512 with the broadcast (per-token) input, down Q3_K
+    // 512 -> 2048, at prompt-batch token counts. Regression cases for an out-of-bounds read of the MMQ kernels at these shapes
+    for (int n : {64, 113, 128, 160, 200, 245, 256, 300}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 256, 8, true,  512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q3_K, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q2_K, GGML_TYPE_F32, 256, 8, true,  512, n, 2048, 1));
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q3_K, GGML_TYPE_F32, 256, 8, false, 2048, n, 512, 1));
+    }
+
     // n_used == n_mats, so every expert can be skipped
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
