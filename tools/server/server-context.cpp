@@ -1760,6 +1760,9 @@ private:
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            if (const char * e = getenv("LLAMA_SERVER_CKPT_USER_MIN")) {
+                SRV_INF("the prompt is not cut at a user message fewer than %d tokens into a batch (LLAMA_SERVER_CKPT_USER_MIN)\n", std::max(0, atoi(e)));
+            }
             if (const char * e = getenv("LLAMA_SERVER_CKPT_NEAR_END")) {
                 SRV_INF("the prompt is cut for a context checkpoint %d and 4 tokens before its end (LLAMA_SERVER_CKPT_NEAR_END)\n",
                         4 + std::max(0, atoi(e)));
@@ -4657,6 +4660,10 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // a user message starts a few tokens into this batch and was not cut off (LLAMA_SERVER_CKPT_USER_MIN):
+                    // 1 = a user message, 2 = the last one. The batch is then checkpointed as if it started there.
+                    int user_start_in_batch = 0;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4705,7 +4712,18 @@ private:
                             const auto & checkpoints = slot.prompt.checkpoints;
 
                             if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
-                                break;
+                                // LLAMA_SERVER_CKPT_USER_MIN=N: a cut that would leave fewer than N tokens in this batch
+                                // is not made. The checkpoint is taken where the batch starts instead (at most N - 1
+                                // tokens before the user message), so a replaced user message re-reads those tokens too
+                                // and every other prompt saves a batch.
+                                static const int checkpoint_user_min = []() {
+                                    const char * e = getenv("LLAMA_SERVER_CKPT_USER_MIN");
+                                    return e != nullptr ? std::max(0, atoi(e)) : 0;
+                                }();
+                                if ((int) (batch.size() - n_tokens_prev) >= checkpoint_user_min) {
+                                    break;
+                                }
+                                user_start_in_batch = pos == last_user_pos ? 2 : 1;
                             }
                         }
 
@@ -4746,8 +4764,8 @@ private:
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
-                    const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_user_start = spans.is_user_start(n_tokens_start) || user_start_in_batch > 0;
+                    const bool is_last_user_message = n_tokens_start == last_user_pos || user_start_in_batch == 2;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
