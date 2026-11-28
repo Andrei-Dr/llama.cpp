@@ -1760,6 +1760,10 @@ private:
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            if (const char * e = getenv("LLAMA_SERVER_CKPT_NEAR_END")) {
+                SRV_INF("the prompt is cut for a context checkpoint %d and 4 tokens before its end (LLAMA_SERVER_CKPT_NEAR_END)\n",
+                        4 + std::max(0, atoi(e)));
+            }
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -4710,8 +4714,16 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                        //
+                        // LLAMA_SERVER_CKPT_NEAR_END=N moves the first one to 4 + N tokens before the end (0: only
+                        // the 4-token one is cut). Every cut is one more batch: in MoE prefill mode that is one more
+                        // pass over the expert weights, whatever the size of the batch.
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            static const int checkpoint_near_end = [](int def) {
+                                const char * e = getenv("LLAMA_SERVER_CKPT_NEAR_END");
+                                return e != nullptr ? std::max(0, atoi(e)) : def;
+                            }(n_ubatch);
+                            static const int checkpoint_offsets[] = {4 + checkpoint_near_end, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
