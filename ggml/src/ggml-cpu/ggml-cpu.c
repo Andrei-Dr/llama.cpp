@@ -1193,6 +1193,13 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+// GGML_CPU_MM_SRC1_ROW=1: mul_mat / mul_mat_id convert each src1 row on one thread instead of splitting every row
+// across all threads. A split row has several cores writing the same cache lines of the work buffer, and with few rows
+// (one token: 1 row into the expert up / gate matrices, n_expert_used rows into down) every thread pays a barrier for a
+// fraction of a row. Same bytes either way: the conversion is per block and every block is written once.
+// Initialized once in ggml_cpu_init(), read-only afterwards.
+static bool ggml_cpu_mm_src1_row = false;
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1378,40 +1385,48 @@ UseGgmlGemm1:;
         GGML_ASSERT(!widen || vec_dot_type == GGML_TYPE_F32);
         GGML_ASSERT(!widen || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16);
 
-    #if 0
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                                ne10);
-                }
-            }
-        }
-    #else
         const int64_t bs = ggml_blck_size(vec_dot_type);
 
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
-                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
+        if (ggml_cpu_mm_src1_row) {
+            const int64_t nr1 = ne11*ne12*ne13;
 
-                    const int64_t ne10_block_size = (ne10_block_end - ne10_block_start) * bs;
+            for (int64_t ir = ith; ir < nr1; ir += nth) {
+                const int64_t i13 = ir/(ne12*ne11);
+                const int64_t i12 = (ir - i13*ne12*ne11)/ne11;
+                const int64_t i11 = ir - i13*ne12*ne11 - i12*ne11;
+                const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11;
+                void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1;
 
-                    if (src1->type == GGML_TYPE_F16) {
-                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, ne10_block_size);
-                    } else if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) src1_row, (float *) wdata_row, ne10_block_size);
-                    } else {
-                        from_float((const float *) src1_row, wdata_row, ne10_block_size);
+                if (src1->type == GGML_TYPE_F16) {
+                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, ne10);
+                } else if (src1->type == GGML_TYPE_BF16) {
+                    ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) src1_row, (float *) wdata_row, ne10);
+                } else {
+                    from_float((const float *) src1_row, wdata_row, ne10);
+                }
+            }
+        } else {
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                        int64_t ne10_block_start = (ith * ne10/bs) / nth;
+                        int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+                        const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
+                        void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
+
+                        const int64_t ne10_block_size = (ne10_block_end - ne10_block_start) * bs;
+
+                        if (src1->type == GGML_TYPE_F16) {
+                            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, ne10_block_size);
+                        } else if (src1->type == GGML_TYPE_BF16) {
+                            ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) src1_row, (float *) wdata_row, ne10_block_size);
+                        } else {
+                            from_float((const float *) src1_row, wdata_row, ne10_block_size);
+                        }
                     }
                 }
             }
         }
-    #endif
     }
 
     if (ith == 0) {
@@ -1658,30 +1673,31 @@ static void ggml_compute_forward_mul_mat_id(
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-#if 0
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = ith; i12 < ne12; i12 += nth) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                               ne10);
+        if (ggml_cpu_mm_src1_row) {
+            const int64_t nr1 = ne11*ne12*ne13;
+
+            for (int64_t ir = ith; ir < nr1; ir += nth) {
+                const int64_t i13 = ir/(ne12*ne11);
+                const int64_t i12 = (ir - i13*ne12*ne11)/ne11;
+                const int64_t i11 = ir - i13*ne12*ne11 - i12*ne11;
+                from_float((const float *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
+                           (void *)                     (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
+                           ne10);
+            }
+        } else {
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                        size_t bs = ggml_blck_size(vec_dot_type);
+                        int64_t ne10_block_start = (ith * ne10/bs) / nth;
+                        int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+                        from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10),
+                                   (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0),
+                                   (ne10_block_end - ne10_block_start) * bs);
+                    }
                 }
             }
         }
-#else
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0),
-                               (ne10_block_end - ne10_block_start) * bs);
-                }
-            }
-        }
-#endif
     }
 
     if (ith == 0) {
@@ -3979,6 +3995,11 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            const char * env = getenv("GGML_CPU_MM_SRC1_ROW");
+            ggml_cpu_mm_src1_row = (env != NULL && atoi(env) == 1);
         }
 
         is_first_call = false;
