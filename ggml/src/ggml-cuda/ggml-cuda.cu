@@ -550,12 +550,17 @@ typedef size_t (*ggml_backend_cuda_oom_handler_t)(ggml_backend_dev_t dev, size_t
 //   OPEN  new executables are admitted
 //   FULL  below the headroom: a graph without executables runs directly
 //   STALE executables were destroyed or pools released since FULL: the next graph that wants one measures once
-// Active: GGML_CUDA_GRAPH_HEADROOM_MIB=N (N > 0) from the start; unset: from the first terminal out-of-memory event of an
-// executable in the process, with a headroom of 32 MiB: an instantiation that still fails after every reclaim step (the
-// chunk runs without a CUDA graph), an executable update that ran out of memory, or a pool growth inside a capture that
-// had to release executables. A reclaim that resolves a plain pool growth or a compute buffer recovery does not arm it,
-// so a process whose executables never run out behaves exactly as without the budget (no measurement, no denied
-// capture); 0: never.
+// GGML_CUDA_GRAPH_HEADROOM_MIB:
+//   unset     active from the start with a headroom of 32 MiB
+//   N > 0     active from the start with a headroom of N MiB
+//   0         never
+//   lazy[:N]  active from the first terminal out-of-memory event of an executable in the process, with a headroom of N
+//             (32) MiB: an instantiation that still fails after every reclaim step (the chunk runs without a CUDA graph),
+//             an executable update that ran out of memory, or a pool growth inside a capture that had to release
+//             executables. A reclaim that resolves a plain pool growth or a compute buffer recovery does not arm it.
+// Why from the start: with a MoE cache on the device, an instantiation that runs out is resolved by the reclaim steps,
+// which shrink the cache for the rest of the process. That is not a terminal event, so the lazy budget never arms and
+// the cache is lost anyway; only a budget that is already active keeps the executable from being built there.
 // Caveat: kernels that pick a variant by whether graphs are enabled (argsort, mean) keep the graphs-on variant.
 enum ggml_cuda_graph_budget_state : int { GGML_CUDA_GRAPH_BUDGET_OPEN = 0, GGML_CUDA_GRAPH_BUDGET_FULL = 1, GGML_CUDA_GRAPH_BUDGET_STALE = 2 };
 static std::atomic<int>  ggml_cuda_graph_budget_states[GGML_CUDA_MAX_DEVICES];
@@ -563,14 +568,18 @@ static std::atomic<bool> ggml_cuda_graph_budget_armed { false };
 
 struct ggml_cuda_graph_budget_config {
     size_t headroom; // bytes, 0 = no budget
-    bool   eager;    // active from the start (the switch was set), not only after the first out-of-memory event
+    bool   eager;    // active from the start, not only after the first terminal out-of-memory event (lazy)
 };
 
 static const ggml_cuda_graph_budget_config & ggml_cuda_graph_budget_cfg() {
     static const ggml_cuda_graph_budget_config cfg = [] {
         const char * e = getenv("GGML_CUDA_GRAPH_HEADROOM_MIB");
         if (e == nullptr) {
-            return ggml_cuda_graph_budget_config { (size_t) 32 << 20, false };
+            return ggml_cuda_graph_budget_config { (size_t) 32 << 20, true };
+        }
+        if (strncmp(e, "lazy", 4) == 0) {
+            const int mib = e[4] == ':' ? std::max(0, atoi(e + 5)) : 32;
+            return ggml_cuda_graph_budget_config { (size_t) mib << 20, false };
         }
         const int mib = std::max(0, atoi(e));
         return ggml_cuda_graph_budget_config { (size_t) mib << 20, mib > 0 };
