@@ -295,6 +295,11 @@ set_tests_properties(test-llama-context PROPERTIES
 
 llama_build(test-fusion.cpp)
 
+# the src1 conversion of mul_mat / mul_mat_id: same bytes for any thread count, in both modes of GGML_CPU_MM_SRC1_ROW
+llama_build_and_test(test-mm-src1-row.cpp  LABEL behavior)
+llama_test(test-mm-src1-row  NAME test-mm-src1-row-on  LABEL behavior)
+set_tests_properties(test-mm-src1-row-on PROPERTIES ENVIRONMENT "GGML_CPU_MM_SRC1_ROW=1")
+
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
